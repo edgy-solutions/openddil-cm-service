@@ -21,6 +21,7 @@ REFUSAL_NO_DETECTED_AT_NS = "no_detected_at_ns"
 REFUSAL_LABELS_NEVER_EXPORTED = "labels_never_exported"
 REFUSAL_UNLABELLED = "unlabelled"
 REFUSAL_NO_TIER = "no_tier"
+REFUSAL_BEFORE_FIRST_TELEMETRY = "before_first_telemetry"
 
 
 def has_tier(tier) -> bool:
@@ -96,7 +97,8 @@ def build_withheld(
 ) -> bytes:
     """A refused episode, kept with its reason (ADR-0055: never dropped).
 
-    stage is "emit" or "backfill". Never refuses: everything is kept.
+    stage is "emit", "backfill" or "apply" (a raise refused before any
+    episode opened). Never refuses: everything is kept.
     """
     ep = episode or {}
     tier = tier or {}

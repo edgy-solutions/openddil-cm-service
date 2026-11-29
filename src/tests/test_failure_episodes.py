@@ -651,14 +651,113 @@ def test_declaration_after_a_refusal_labels_the_next_fault(published):
     assert json.loads(got[0][2])["originator_nation"] == "ATL"
 
 
-def test_cm_event_before_the_first_event_after_a_wipe_is_dropped(published, caplog):
-    """The window between a wipe and the asset's first telemetry event: a CM
-    event finds no record and is dropped with a warning, so no episode opens
-    and nothing is published or withheld. The cm-events topic keeps it for
-    replay."""
+def _fault_wire_event(event_id="wire-1"):
+    from openddil.configuration.v1 import cm_events_pb2 as cme
+    evt = cme.CmEvent()
+    evt.event_id = event_id
+    evt.recorded_by = "operator-a"
+    evt.manual_discrepancy.description = "module fault"
+    evt.manual_discrepancy.severity = "MAJOR"
+    evt.manual_discrepancy.source = "operator_report"
+    evt.manual_discrepancy.component = "tr_module"
+    evt.manual_discrepancy.fault_code = "F-1234"
+    return evt.SerializeToString()
+
+
+def test_fault_before_the_first_event_after_a_wipe_is_withheld(published):
+    """The window between a wipe and the asset's first telemetry event: a
+    raise finds no record. The filer was told 202, so the fault is kept on
+    the withheld topic with its reason, and no state is set."""
+    before = _counter("apply", "before_first_telemetry")
+    wiped = StubCtx(key=ASSET, now_ns=_now_ns())
+    _open(wiped)
+    assert wiped._state == {}
+    assert _fe(published) == []
+    assert [p for p in published if p[0] == "asset-cm-state"] == []
+    w = _withheld(published)
+    assert len(w) == 1 and w[0][1] == ASSET
+    obj = json.loads(w[0][2])
+    assert obj["stage"] == "apply" and obj["reason"] == "before_first_telemetry"
+    assert obj["labels"] is None
+    assert obj["tier"] == {"edge_id": "", "region_id": ""}
+    assert obj["detected_at_ns"] == wiped._now_ns
+    ep = obj["episode"]
+    assert ep["component"] == "tr_module" and ep["fault_code"] == "F-1234"
+    assert [s["source"] for s in ep["sources"]] == ["operator_report"]
+    assert ep["event_id"] == "e1" and ep["recorded_by"] == "operator-a"
+    assert _counter("apply", "before_first_telemetry") == before + 1
+
+
+def test_withheld_fault_has_the_id_an_accepted_raise_gets(published):
+    wiped = StubCtx(key=ASSET, now_ns=_now_ns())
+    _open(wiped)
+    want = json.loads(_withheld(published)[0][2])["discrepancy_id"]
+    known = _labelled_ctx()
+    _open(known)
+    got = known._state["am_state"]["manual_discrepancies"][0]["discrepancy_id"]
+    assert want == got != ""
+
+
+def test_unkeyed_raise_before_first_telemetry_is_withheld(published):
+    wiped = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(apply_cm_event(wiped, {
+        "eventId": "u1", "recordedBy": "operator-a",
+        "manualDiscrepancy": {"description": "unkeyed fault"},
+    }))
+    assert wiped._state == {}
+    w = _withheld(published)
+    assert len(w) == 1
+    ep = json.loads(w[0][2])["episode"]
+    assert ep["event_id"] == "u1" and ep["recorded_by"] == "operator-a"
+    assert ep["discrepancy_id"] != ""
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _resolve_cm_event(),
+    lambda: {"eventId": "p1", "partReplaced": {"slotId": "s1", "newCiId": "c1"}},
+])
+def test_other_cm_events_before_first_telemetry_are_still_dropped(
+        published, caplog, make):
     wiped = StubCtx(key=ASSET, now_ns=_now_ns())
     with caplog.at_level("WARNING"):
-        _open(wiped)
+        asyncio.run(apply_cm_event(wiped, make()))
     assert wiped._state == {}
     assert published == []
     assert f"Dropping CM event for unknown asset {ASSET}" in caplog.text
+
+
+def test_withheld_fault_is_not_republished_on_replay(published):
+    first = JournalCtx(ASSET, _now_ns())
+    _open(first)
+    assert len(_withheld(published)) == 1
+    retry = JournalCtx(ASSET, _now_ns(), journal=first.journal)
+    _open(retry)
+    assert len(_withheld(published)) == 1
+
+
+def test_first_telemetry_after_a_withheld_fault_is_first_seen(published):
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    _open(ctx)
+    assert ctx._state == {}
+    asyncio.run(observe(ctx, _feed_event("ATL")))
+    st = ctx._state["am_state"]
+    assert st["manual_discrepancies"] == []
+    assert st["originator_nation"] == "ATL"
+    # A second filing opens the episode normally; its close is published.
+    _open(ctx, event_id="e2")
+    assert len(ctx._state["am_state"]["manual_discrepancies"]) == 1
+    ctx._now_ns += 60 * 1_000_000_000
+    _close(ctx)
+    assert len(_fe(published)) == 1
+    assert len(_withheld(published)) == 1
+
+
+def test_protobuf_fault_before_first_telemetry_is_withheld(published):
+    wiped = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(apply_cm_event(wiped, _fault_wire_event()))
+    assert wiped._state == {}
+    w = _withheld(published)
+    assert len(w) == 1
+    ep = json.loads(w[0][2])["episode"]
+    assert ep["event_id"] == "wire-1" and ep["recorded_by"] == "operator-a"
+    assert ep["component"] == "tr_module" and ep["fault_code"] == "F-1234"
