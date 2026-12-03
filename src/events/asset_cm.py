@@ -237,9 +237,12 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
 
     stored = await ctx.get(_KEY_AM_STATE, type_hint=dict)
     if stored is None:
-        # CM events for unknown assets are not actionable until first
-        # telemetry arrives. Log and drop; the cm-events topic retains them
-        # for 30 days so an operator can replay.
+        # No record yet, so a CM event has nothing to apply to. A raise is
+        # kept as a withheld record (the filer was already told 202); other
+        # CM events are still dropped and logged, and the cm-events topic
+        # retains them for 30 days so an operator can replay.
+        if await _withhold_fault_before_telemetry(ctx, asset_id, event, now_ns):
+            return
         logger.warning(
             "Dropping CM event for unknown asset %s: %s",
             asset_id, event.get("eventId") or event.get("event_id"),
@@ -948,6 +951,53 @@ async def _emit_asset_cm_state(
             value=json.dumps(payload).encode("utf-8"),
         ),
     )
+
+
+async def _withhold_fault_before_telemetry(
+    ctx: restate.ObjectContext,
+    asset_id: str,
+    event: dict,
+    now_ns: int,
+) -> bool:
+    """Keep a fault raised before the asset's first telemetry as a refused record.
+
+    Returns True when the record was published, False (nothing published) for
+    any event that is not a raise. Sets no Restate state: the asset stays
+    unknown, so its first telemetry event still takes the first-seen path.
+    """
+    if not (event.get("manualDiscrepancy") or event.get("manual_discrepancy")):
+        return False
+
+    def _field(camel: str, snake: str) -> str:
+        return event.get(camel) or event.get(snake) or ""
+
+    rec = AsMaintainedRecord(asset_id=asset_id)
+    _apply_event_to_record(rec, event, now_ns)
+    episode = dataclasses.asdict(rec.manual_discrepancies[0])
+    episode["event_id"] = _field("eventId", "event_id")
+    episode["recorded_by"] = _field("recordedBy", "recorded_by")
+    episode["recorded_at"] = _field("recordedAt", "recorded_at")
+    refusal = {
+        "reason": fe.REFUSAL_BEFORE_FIRST_TELEMETRY,
+        "asset_id": asset_id,
+        "discrepancy_id": episode["discrepancy_id"],
+    }
+    logger.warning(
+        "failure_episode_refused reason=%s asset_id=%s discrepancy_id=%s",
+        refusal["reason"], refusal["asset_id"], refusal["discrepancy_id"],
+    )
+    value = fe.build_withheld(asset_id, None, {}, episode, refusal, "apply")
+    await ctx.run(
+        "publish-failure-episode-withheld",
+        lambda: _publish_kafka(  # produces: failure-episodes-withheld
+            topic=fe.WITHHELD_TOPIC,
+            key=asset_id,
+            value=value,
+        ),
+    )
+    cm_failure_episode_withheld_total.labels(
+        stage="apply", reason=refusal["reason"]).inc()
+    return True
 
 
 async def _emit_failure_episode(
