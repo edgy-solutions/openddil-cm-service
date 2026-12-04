@@ -213,6 +213,9 @@ class AsMaintainedRecord:
     # last. Pre-ADR-0029 records decode with the default, as with edge_id.
     originator_nation: str = ""
     releasable_to: list[str] = field(default_factory=list)
+    # The stamp's label, carried unchanged; set only with a stated nation;
+    # never logged.
+    label: dict | None = None
 
     # ADR-0051 slice item 1. Closed manual-discrepancy episodes, append-only
     # (`manual_discrepancies` keeps meaning "open episodes only"), and the

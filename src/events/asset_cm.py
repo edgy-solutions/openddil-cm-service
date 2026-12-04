@@ -205,6 +205,9 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     if nation:
         record.originator_nation = nation
         record.releasable_to = releasable
+        # The label body travels with the nation that came with it: a stated
+        # nation without a label clears an old one.
+        record.label = _extract_label(event)
 
     record.last_observed_at_ns = now_ns
     if record.lifecycle == am.LIFECYCLE_STALE:
@@ -766,6 +769,7 @@ def _reanalyze(record: AsMaintainedRecord, *, now_ns: int) -> AsMaintainedRecord
     preserved_region = record.region_id
     preserved_nation = record.originator_nation
     preserved_releasable = list(record.releasable_to)
+    preserved_label = record.label
     # ADR-0051 slice item 1: closed episodes and the context frozen at open
     # are dataclass-only too. Losing them here would be the same silent
     # partial propagation: the history is there until the next recompute.
@@ -811,6 +815,7 @@ def _reanalyze(record: AsMaintainedRecord, *, now_ns: int) -> AsMaintainedRecord
     out.region_id = preserved_region
     out.originator_nation = preserved_nation
     out.releasable_to = preserved_releasable
+    out.label = preserved_label
     out.closed_episodes = preserved_closed
     out.episode_context = preserved_context
     return out
@@ -927,6 +932,9 @@ async def _emit_asset_cm_state(
     # stays on the record and in Restate state (it drives STALE) but is not
     # part of the wire, so a sample alone does not change the payload.
     payload.pop("last_observed_at_ns", None)
+    # No label: publish today's bytes and today's signature.
+    if payload.get("label") is None:
+        payload.pop("label", None)
     # Publish only when the wire payload changed. as_of_ns is excluded from
     # the signature, so the published as_of_ns reads as "CM state as of its
     # last change". A missing key (first call, Restate wipe) always publishes.
@@ -1013,7 +1021,8 @@ async def _emit_failure_episode(
     value, refusal = fe.build_record(
         record.asset_id,
         {"originator_nation": record.originator_nation,
-         "releasable_to": record.releasable_to},
+         "releasable_to": record.releasable_to,
+         **_label_member(record)},
         {"edge_id": record.edge_id, "region_id": record.region_id},
         dataclasses.asdict(closed),
     )
@@ -1025,7 +1034,8 @@ async def _emit_failure_episode(
         withheld = fe.build_withheld(
             record.asset_id,
             {"originator_nation": record.originator_nation,
-             "releasable_to": record.releasable_to},
+             "releasable_to": record.releasable_to,
+             **_label_member(record)},
             {"edge_id": record.edge_id, "region_id": record.region_id},
             dataclasses.asdict(closed), refusal, "emit",
         )
@@ -1201,9 +1211,14 @@ def _build_cloud_event(
         # disjunction -- so `[]` labels the row on both columns while NULL
         # leaves it unlabelled. Do not "fix" an empty releasable_to into a
         # nation list here.
+        #
+        # The label body (ADR-0055) travels with the nation pair, same rule:
+        # carried unchanged, only when the record holds one.
         "originator_nation": record.originator_nation,
         "releasable_to": list(record.releasable_to),
     }
+    if record.label is not None:
+        data["label"] = record.label
     ce = CloudEvent(
         attributes={
             "specversion": "1.0",
@@ -1274,6 +1289,29 @@ def _extract_releasability(event: dict | None) -> tuple[str, list[str]]:
     nation = prov.get("originatorNation") or prov.get("originator_nation") or ""
     releasable = prov.get("releasableTo") or prov.get("releasable_to") or []
     return nation, list(releasable)
+
+
+def _extract_label(event: dict | None) -> dict | None:
+    """Return the stamp's label from a decoded event's provenance, or None.
+
+    Opaque here: the dict is kept as it came, members unchanged, and is never
+    logged. Present only when it is a dict whose `key` is a non-empty string
+    (a `refused:` key counts: the store records the refusal). Never raises."""
+    try:
+        prov = (event or {}).get("provenance") or {}
+        label = prov.get("label")
+        if isinstance(label, dict):
+            key = label.get("key")
+            if isinstance(key, str) and key:
+                return dict(label)
+    except Exception:
+        return None
+    return None
+
+
+def _label_member(record: AsMaintainedRecord) -> dict:
+    """{"label": ...} only when the record holds one, else {}."""
+    return {} if record.label is None else {"label": record.label}
 
 
 def _extract_origin(event: dict | None) -> tuple[str, str]:
@@ -1449,6 +1487,7 @@ def _dict_to_record(d: dict) -> AsMaintainedRecord:
         region_id=d.get("region_id", ""),
         originator_nation=d.get("originator_nation", ""),
         releasable_to=list(d.get("releasable_to", [])),
+        label=d.get("label"),
         closed_episodes=[
             _closed_from_dict(x) for x in d.get("closed_episodes", [])
         ],

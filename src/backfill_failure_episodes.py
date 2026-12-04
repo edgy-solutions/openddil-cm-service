@@ -95,6 +95,8 @@ def _iter_state(admin: str, fetch):
         if "originator_nation" in st:
             labels = {"originator_nation": st.get("originator_nation") or "",
                       "releasable_to": list(st.get("releasable_to") or [])}
+            if isinstance(st.get("label"), dict):
+                labels["label"] = st["label"]
         tier = {"edge_id": st.get("edge_id", ""), "region_id": st.get("region_id", "")}
         eps = st.get("closed_episodes") or []
         yield asset_id, labels, tier, eps, None
