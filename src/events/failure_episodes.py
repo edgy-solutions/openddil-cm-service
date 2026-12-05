@@ -40,7 +40,9 @@ def build_record(
 ) -> tuple[bytes | None, dict | None]:
     """Return (bytes, None) or (None, {"reason", "asset_id", "discrepancy_id"}).
 
-    labels: {"originator_nation", "releasable_to"} or None (never exported).
+    labels: {"originator_nation", "releasable_to", optional "label"} or None
+    (never exported). A dict `label` is carried unchanged as `label`; absent
+    or None adds no key. Its absence never refuses: the nation decides.
     tier: {"edge_id", "region_id"}. A tier block with neither id (a
     non-empty string) is refused as no_tier; a record is never the hub's for
     lack of one.
@@ -84,6 +86,8 @@ def build_record(
         "region_id": (tier["region_id"]
                       if isinstance(tier.get("region_id"), str) else ""),
     }
+    if isinstance(labels.get("label"), dict):
+        obj["label"] = labels["label"]
     return json.dumps(obj, sort_keys=True).encode("utf-8"), None
 
 
