@@ -140,10 +140,43 @@ def test_later_event_without_nation_keeps_label(published):
     assert ctx._state["am_state"]["label"] == LABEL
 
 
-def test_later_event_with_nation_and_no_label_clears_it(published):
+def test_same_nation_without_a_label_keeps_it(published):
+    # Ruled 5 December: a body is cleared only when the nation changes.
     ctx = StubCtx(key=ASSET, now_ns=_now_ns())
     asyncio.run(observe(ctx, _event()))
     asyncio.run(observe(ctx, _event(nation="ATL", label=None)))
+    assert ctx._state["am_state"]["label"] == LABEL
+    assert _state_payloads(published)[-1]["label"] == LABEL
+
+
+def test_new_nation_without_a_label_clears_it(published):
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event()))
+    asyncio.run(observe(ctx, _event(nation="BDR", label=None)))
+    assert ctx._state["am_state"]["originator_nation"] == "BDR"
+    assert ctx._state["am_state"]["label"] is None
+    assert "label" not in _state_payloads(published)[-1]
+
+
+def test_new_nation_with_a_label_replaces_it(published):
+    other = dict(LABEL, key="lk2:" + "b" * 64)
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event()))
+    asyncio.run(observe(ctx, _event(nation="BDR", label=other)))
+    assert ctx._state["am_state"]["label"] == other
+
+
+def test_same_nation_with_a_new_label_replaces_it(published):
+    other = dict(LABEL, key="lk2:" + "c" * 64)
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event()))
+    asyncio.run(observe(ctx, _event(nation="ATL", label=other)))
+    assert ctx._state["am_state"]["label"] == other
+
+
+def test_first_nation_without_a_label_sets_none(published):
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event(label=None)))
     assert ctx._state["am_state"]["label"] is None
     assert "label" not in _state_payloads(published)[-1]
 

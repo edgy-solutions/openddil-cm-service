@@ -203,11 +203,16 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     # requires a positive statement.
     nation, releasable = _extract_releasability(event)
     if nation:
+        # The label body is cleared only when the nation changes (ruled
+        # 5 December): the same nation arriving without a body keeps the body
+        # it had, so one thin event cannot strip the asset's holders. A
+        # different nation, with or without a body, replaces the pair and its
+        # body. A body that arrives always replaces the old one.
+        label = _extract_label(event)
+        if label is not None or nation != record.originator_nation:
+            record.label = label
         record.originator_nation = nation
         record.releasable_to = releasable
-        # The label body travels with the nation that came with it: a stated
-        # nation without a label clears an old one.
-        record.label = _extract_label(event)
 
     record.last_observed_at_ns = now_ns
     if record.lifecycle == am.LIFECYCLE_STALE:
