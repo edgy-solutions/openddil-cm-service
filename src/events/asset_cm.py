@@ -822,26 +822,18 @@ def _carry_detection_times(
 ) -> None:
     """Keep detected_at_ns (and the advisory's generated_at_ns when the
     advisory content is unchanged) for analyzer findings that were already
-    open (matched on discrepancy_id plus advisory inputs, see below). A
-    finding with no previous match keeps now, so a finding that
-    clears and later returns is a new episode. Mutates `current`."""
-    # discrepancy_id alone is not unique within one analysis: the analyzer
-    # hashes asset, type and related ci/mod only, so every "unverified slot"
-    # finding on an asset shares one id. The advisory's `inputs` carry the
-    # slot, so the identity of a finding is (id, inputs). Any residual
-    # collision pairs in output order.
-    prev_by_key: dict[tuple, list[DiscrepancyRecord]] = {}
-    for d in previous:
-        prev_by_key.setdefault(
-            (d.discrepancy_id, tuple(d.advisory_provenance.inputs)), []
-        ).append(d)
-    for d in current:
-        matches = prev_by_key.get(
-            (d.discrepancy_id, tuple(d.advisory_provenance.inputs))
-        )
-        if not matches:
-            continue
-        prev = matches.pop(0)
+    open (matched on discrepancy_id plus advisory inputs, then on type plus
+    advisory inputs, see below). A finding with no previous match keeps now,
+    so a finding that clears and later returns is a new episode. Mutates
+    `current`."""
+    # The slot is part of the id for missing-CI findings, so the first pass,
+    # on (discrepancy_id, inputs), is exact for them. The second pass, on
+    # (type, inputs) against previous findings the first pass did not use,
+    # keeps first-detected times across the one-time id change: at the first
+    # recompute after upgrade the missing-CI ids gained the slot, so they no
+    # longer equal the stored ones. It also pairs any residual collision in
+    # output order.
+    def carry(prev: DiscrepancyRecord, d: DiscrepancyRecord) -> None:
         d.detected_at_ns = prev.detected_at_ns
         same_advisory = (
             prev.recommended_action == d.recommended_action
@@ -852,6 +844,38 @@ def _carry_detection_times(
             d.advisory_provenance.generated_at_ns = (
                 prev.advisory_provenance.generated_at_ns
             )
+
+    prev_by_key: dict[tuple, list[DiscrepancyRecord]] = {}
+    for d in previous:
+        prev_by_key.setdefault(
+            (d.discrepancy_id, tuple(d.advisory_provenance.inputs)), []
+        ).append(d)
+    consumed: set[int] = set()
+    unmatched: list[DiscrepancyRecord] = []
+    for d in current:
+        matches = prev_by_key.get(
+            (d.discrepancy_id, tuple(d.advisory_provenance.inputs))
+        )
+        if not matches:
+            unmatched.append(d)
+            continue
+        prev = matches.pop(0)
+        consumed.add(id(prev))
+        carry(prev, d)
+
+    if not unmatched:
+        return
+    prev_by_type: dict[tuple, list[DiscrepancyRecord]] = {}
+    for d in previous:
+        if id(d) in consumed:
+            continue
+        prev_by_type.setdefault(
+            (d.type, tuple(d.advisory_provenance.inputs)), []
+        ).append(d)
+    for d in unmatched:
+        matches = prev_by_type.get((d.type, tuple(d.advisory_provenance.inputs)))
+        if matches:
+            carry(matches.pop(0), d)
 
 
 # `_disc_record_to_proto_local` lived here and was a hand copy of
