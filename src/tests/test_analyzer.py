@@ -6,6 +6,7 @@ Coverage target: 90%+ on discrepancy/analyzer.py.
 from __future__ import annotations
 
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -423,6 +424,86 @@ def test_discrepancy_id_stable_across_recomputations():
     discs_a = compute_discrepancies(state, bl, now_override=NOW_NS)
     discs_b = compute_discrepancies(state, bl, now_override=NOW_NS + 10**9)
     assert discs_a[0].discrepancy_id == discs_b[0].discrepancy_id
+
+
+def _four_slot_baseline() -> cb.ConfigurationBaseline:
+    return _baseline(authorized_cis=[
+        _auth_ci(f"S{n}", ["P1"]) for n in range(1, 5)
+    ])
+
+
+def test_missing_ci_ids_distinct_per_slot_unverified():
+    bl = _four_slot_baseline()
+    state = am.AsMaintainedConfiguration()
+    state.asset_id = "asset-slots"
+    state.baseline_id = bl.baseline_id
+    for n in range(1, 5):
+        slot = state.installed.add()
+        slot.slot_id = f"S{n}"
+        slot.ci_id = ""
+
+    discs = compute_discrepancies(state, bl, now_override=NOW_NS)
+    missing = [d for d in discs if d.type == disc.DISCREPANCY_MISSING_CI]
+    assert len(missing) == 4
+    assert len({d.discrepancy_id for d in missing}) == 4
+
+
+def test_missing_ci_ids_distinct_per_slot_empty():
+    bl = _four_slot_baseline()
+    state = am.AsMaintainedConfiguration()
+    state.asset_id = "asset-slots"
+    state.baseline_id = bl.baseline_id
+
+    discs = compute_discrepancies(state, bl, now_override=NOW_NS)
+    missing = [d for d in discs if d.type == disc.DISCREPANCY_MISSING_CI]
+    assert len(missing) == 4
+    assert len({d.discrepancy_id for d in missing}) == 4
+
+
+def test_missing_ci_id_stable_across_recomputations():
+    bl = _baseline(authorized_cis=[_auth_ci("S1", ["P1"])])
+    state = am.AsMaintainedConfiguration()
+    state.asset_id = "asset-slots"
+    state.baseline_id = bl.baseline_id
+    slot = state.installed.add()
+    slot.slot_id = "S1"
+    slot.ci_id = ""
+
+    discs_a = compute_discrepancies(state, bl, now_override=NOW_NS)
+    discs_b = compute_discrepancies(state, bl, now_override=NOW_NS + 10**9)
+    assert len(discs_a) == 1 and len(discs_b) == 1
+    assert discs_a[0].discrepancy_id == discs_b[0].discrepancy_id
+
+
+def test_ids_unchanged_for_other_types():
+    # MISSING_MOD: seed has no related ci and no slot.
+    bl = _baseline(required_mods=[_required_mod("M1")])
+    state = am.AsMaintainedConfiguration()
+    state.asset_id = "asset-stable"
+    state.baseline_id = bl.baseline_id
+    discs = compute_discrepancies(state, bl, now_override=NOW_NS)
+    mods = [d for d in discs if d.type == disc.DISCREPANCY_MISSING_MOD]
+    assert len(mods) == 1
+    assert mods[0].discrepancy_id == str(uuid.uuid5(
+        uuid.NAMESPACE_URL, f"asset-stable|{disc.DISCREPANCY_MISSING_MOD}||M1"))
+
+    # UNAUTHORIZED_PART: seed carries the related ci only.
+    bl2 = _baseline(authorized_cis=[_auth_ci("engine", ["P1", "P2"])])
+    state2 = am.AsMaintainedConfiguration()
+    state2.asset_id = "asset-stable"
+    state2.baseline_id = bl2.baseline_id
+    slot = state2.installed.add()
+    slot.slot_id = "engine"
+    slot.ci_id = "ci-bad"
+    discs2 = compute_discrepancies(
+        state2, bl2, now_override=NOW_NS,
+        installed_ci_records={"ci-bad": _ci_record("ci-bad", "P-WRONG", "A")})
+    unauth = [d for d in discs2
+              if d.type == disc.DISCREPANCY_UNAUTHORIZED_PART]
+    assert len(unauth) == 1
+    assert unauth[0].discrepancy_id == str(uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"asset-stable|{disc.DISCREPANCY_UNAUTHORIZED_PART}|ci-bad|"))
 
 
 # ---------------------------------------------------------------------------
