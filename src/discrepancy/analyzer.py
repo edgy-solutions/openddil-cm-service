@@ -201,6 +201,7 @@ def compute_discrepancies(
                 severity=disc.SEVERITY_MAJOR,
                 recommended_action=f"Install authorized part in slot {auth.slot_id}",
                 related_ci_id="",
+                related_slot_id=auth.slot_id,
                 detected_at_ns=now_ns,
                 rule_id="authorized-ci.slot-empty",
                 inputs=[f"baseline:{baseline.baseline_id}", f"slot:{auth.slot_id}"],
@@ -224,6 +225,7 @@ def compute_discrepancies(
                 recommended_action=f"Perform inspection to record installed CI in "
                                    f"slot {auth.slot_id}",
                 related_ci_id="",
+                related_slot_id=auth.slot_id,
                 detected_at_ns=now_ns,
                 rule_id="authorized-ci.unverified",
                 inputs=[f"baseline:{baseline.baseline_id}", f"slot:{auth.slot_id}"],
@@ -370,6 +372,7 @@ def _make_discrepancy(
     detected_at_ns: int,
     related_ci_id: str = "",
     related_mod_id: str = "",
+    related_slot_id: str = "",
     rule_id: str = "",
     inputs: list[str] | None = None,
     extra_limitations: tuple[int, ...] = (),
@@ -379,6 +382,11 @@ def _make_discrepancy(
     # Stable id from (asset, type, related ref) so the same finding across
     # recomputations carries the same discrepancy_id — enables deduplication.
     seed = f"{asset_id}|{dtype}|{related_ci_id}|{related_mod_id}"
+    if related_slot_id:
+        # The missing-CI rules have no related CI, so without the slot every
+        # missing-CI finding on an asset shared one id. Only they pass a slot,
+        # so every other finding's id is unchanged.
+        seed += f"|slot:{related_slot_id}"
     d.discrepancy_id = str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
     d.type = dtype
     d.description = description
