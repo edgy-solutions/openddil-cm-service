@@ -64,6 +64,7 @@ from as_maintained.store_read import (
     read_declared_baseline,
     read_maintained_history,
     read_manual_discrepancies,
+    read_withheld_closes,
 )
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
@@ -1009,7 +1010,7 @@ async def _withhold_fault_before_telemetry(
 async def _emit_failure_episode(
     ctx: restate.ObjectContext,
     record: AsMaintainedRecord,
-    closed: ClosedEpisodeRecord,
+    closed: ClosedEpisodeRecord | dict,
     *,
     release: bool = False,
 ) -> bool:
@@ -1024,12 +1025,13 @@ async def _emit_failure_episode(
     close made now. A record it still refuses publishes nothing at all: its
     withheld record is already on failure-episodes-withheld.
     """
+    ep = closed if isinstance(closed, dict) else dataclasses.asdict(closed)
     value, refusal = fe.build_record(
         record.asset_id,
         {"originator_nation": record.originator_nation,
          "releasable_to": record.releasable_to},
         {"edge_id": record.edge_id, "region_id": record.region_id},
-        dataclasses.asdict(closed),
+        ep,
     )
     if refusal is not None and release:
         logger.warning(
@@ -1049,7 +1051,7 @@ async def _emit_failure_episode(
             {"originator_nation": record.originator_nation,
              "releasable_to": record.releasable_to},
             {"edge_id": record.edge_id, "region_id": record.region_id},
-            dataclasses.asdict(closed), refusal, "emit",
+            ep, refusal, "emit",
         )
         await ctx.run(
             "publish-failure-episode-withheld",
@@ -1092,7 +1094,11 @@ async def _release_withheld_closes(
     declaration withheld. Called once per asset, by observe, on the event
     that first gives the record both labels and a tier.
 
-    Reads live state. Until that event, every close went through
+    Reads live state first, then the store for closes withheld before a
+    Restate state wipe (the wipe destroys live state; the withheld table
+    survives). A close in both is emitted once, live state winning. A
+    duplicate publish while the projector lags is harmless: failure_episodes
+    keeps the first write. Until that event, every close went through
     _emit_failure_episode with a record that failed the asset-level gate, so
     every entry in closed_episodes was withheld for one of the reasons in
     fe.RELEASABLE_REASONS, or for a per-episode reason the builder still
@@ -1113,10 +1119,34 @@ async def _release_withheld_closes(
             released += 1
             cm_failure_episode_release_total.labels(
                 outcome="released", reason="").inc()
+    stored_released = 0
+    if store_configured():
+        dsn = _store_dsn
+        reasons = sorted(fe.RELEASABLE_REASONS)
+
+        async def _read_withheld() -> list[dict]:
+            return await read_withheld_closes(dsn, record.asset_id, reasons)
+
+        bodies = await ctx.run("restore-withheld-closes", _read_withheld)
+        for body in bodies or []:
+            ep = body.get("episode") if isinstance(body, dict) else None
+            if not isinstance(ep, dict):
+                continue
+            ident = (ep.get("discrepancy_id") or "",
+                     int(ep.get("detected_at_ns") or 0))
+            if ident in seen:
+                continue
+            seen.add(ident)
+            if await _emit_failure_episode(ctx, record, ep, release=True):
+                released += 1
+                stored_released += 1
+                cm_failure_episode_release_total.labels(
+                    outcome="released", reason="store").inc()
     if seen:
         logger.info(
-            "failure_episode_release asset_id=%s released=%d kept=%d",
-            record.asset_id, released, len(seen) - released,
+            "failure_episode_release asset_id=%s released=%d kept=%d "
+            "from_store=%d",
+            record.asset_id, released, len(seen) - released, stored_released,
         )
     return released
 
