@@ -68,6 +68,7 @@ from as_maintained.store_read import (
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
 from events import failure_episodes as fe
+from metrics import cm_failure_episode_release_total
 from metrics import cm_failure_episode_withheld_total
 from discrepancy.analyzer import (
     compute_discrepancies,
@@ -187,6 +188,9 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
         # more to do.
         return
 
+    # Read before this event's labels and tier land: see _release_withheld_closes.
+    exportable_before = _exportable(record)
+
     # Phase 6b §A: refresh origin-node provenance from the inbound event so
     # subsequent emissions from recheck_compliance / decommission inherit
     # the latest edge attribution.
@@ -215,6 +219,8 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
+    if not exportable_before and _exportable(record):
+        await _release_withheld_closes(ctx, record)
     await _schedule_next_recheck(ctx, record, now_ns)
 
 
@@ -1004,11 +1010,19 @@ async def _emit_failure_episode(
     ctx: restate.ObjectContext,
     record: AsMaintainedRecord,
     closed: ClosedEpisodeRecord,
-) -> None:
+    *,
+    release: bool = False,
+) -> bool:
     """Publish one closed episode to failure-episodes, once per close.
 
     Journaled through ctx.run, so a handler retry does not re-publish. A
-    refusal publishes nothing and is logged; the close itself is unchanged.
+    refusal publishes nothing to failure-episodes and is logged; the close
+    itself is unchanged. Returns True when the record was published.
+
+    release=True is the late emit of a close withheld for want of labels or a
+    tier (_release_withheld_closes). Same builder, same labels and tier as a
+    close made now. A record it still refuses publishes nothing at all: its
+    withheld record is already on failure-episodes-withheld.
     """
     value, refusal = fe.build_record(
         record.asset_id,
@@ -1017,6 +1031,14 @@ async def _emit_failure_episode(
         {"edge_id": record.edge_id, "region_id": record.region_id},
         dataclasses.asdict(closed),
     )
+    if refusal is not None and release:
+        logger.warning(
+            "failure_episode_release_kept reason=%s asset_id=%s discrepancy_id=%s",
+            refusal["reason"], refusal["asset_id"], refusal["discrepancy_id"],
+        )
+        cm_failure_episode_release_total.labels(
+            outcome="kept", reason=refusal["reason"]).inc()
+        return False
     if refusal is not None:
         logger.warning(
             "failure_episode_refused reason=%s asset_id=%s discrepancy_id=%s",
@@ -1039,15 +1061,64 @@ async def _emit_failure_episode(
         )
         cm_failure_episode_withheld_total.labels(
             stage="emit", reason=refusal["reason"]).inc()
-        return
+        return False
     await ctx.run(
-        "publish-failure-episode",
+        "publish-failure-episode-release" if release else "publish-failure-episode",
         lambda: _publish_kafka(  # produces: failure-episodes
             topic=fe.TOPIC,
             key=record.asset_id,
             value=value,
         ),
     )
+    return True
+
+
+def _exportable(record: AsMaintainedRecord) -> bool:
+    """True when the record's labels and tier pass the builder's asset-level
+    gate, so a close made now would be published. Both are sticky in observe
+    (set only from a non-empty value), so once True it stays True."""
+    return fe.label_tier_refusal(
+        {"originator_nation": record.originator_nation,
+         "releasable_to": record.releasable_to},
+        {"edge_id": record.edge_id, "region_id": record.region_id},
+    ) is None
+
+
+async def _release_withheld_closes(
+    ctx: restate.ObjectContext,
+    record: AsMaintainedRecord,
+) -> int:
+    """ADR-0050 amendment 2026-12-09: release the closes the missing
+    declaration withheld. Called once per asset, by observe, on the event
+    that first gives the record both labels and a tier.
+
+    Reads live state. Until that event, every close went through
+    _emit_failure_episode with a record that failed the asset-level gate, so
+    every entry in closed_episodes was withheld for one of the reasons in
+    fe.RELEASABLE_REASONS, or for a per-episode reason the builder still
+    refuses (kept). Each is emitted at most once, by its identity pair
+    (discrepancy_id, detected_at_ns), with its own close time. Not repeated:
+    the gate cannot close again, and the publishes are journaled.
+
+    Returns the number released.
+    """
+    seen: set[tuple[str, int]] = set()
+    released = 0
+    for closed in record.closed_episodes:
+        ident = (closed.discrepancy_id, int(closed.detected_at_ns or 0))
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if await _emit_failure_episode(ctx, record, closed, release=True):
+            released += 1
+            cm_failure_episode_release_total.labels(
+                outcome="released", reason="").inc()
+    if seen:
+        logger.info(
+            "failure_episode_release asset_id=%s released=%d kept=%d",
+            record.asset_id, released, len(seen) - released,
+        )
+    return released
 
 
 async def _emit_tactical_event(

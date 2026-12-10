@@ -23,6 +23,11 @@ REFUSAL_UNLABELLED = "unlabelled"
 REFUSAL_NO_TIER = "no_tier"
 REFUSAL_BEFORE_FIRST_TELEMETRY = "before_first_telemetry"
 
+# The reasons a declaration can lift (ADR-0050 amendment, 2026-12-09): the
+# asset had no labels or no tier. Every other reason stays withheld.
+RELEASABLE_REASONS = frozenset(
+    {REFUSAL_LABELS_NEVER_EXPORTED, REFUSAL_UNLABELLED, REFUSAL_NO_TIER})
+
 
 def has_tier(tier) -> bool:
     """True when edge_id or region_id is a non-empty string."""
@@ -30,6 +35,19 @@ def has_tier(tier) -> bool:
         return False
     return any(isinstance(tier.get(k), str) and tier.get(k)
                for k in ("edge_id", "region_id"))
+
+
+def label_tier_refusal(labels: dict | None, tier: dict | None) -> str | None:
+    """The asset-level gate of build_record: a reason in RELEASABLE_REASONS,
+    or None when the labels and tier would let a record through. build_record
+    applies it after its per-episode checks; the release reads it on its own."""
+    if labels is None:
+        return REFUSAL_LABELS_NEVER_EXPORTED
+    if not (labels.get("originator_nation") or ""):
+        return REFUSAL_UNLABELLED
+    if not has_tier(tier):
+        return REFUSAL_NO_TIER
+    return None
 
 
 def build_record(
@@ -58,13 +76,10 @@ def build_record(
     detected = ep.get("detected_at_ns") or 0
     if not detected:
         return refuse(REFUSAL_NO_DETECTED_AT_NS)
-    if labels is None:
-        return refuse(REFUSAL_LABELS_NEVER_EXPORTED)
-    nation = labels.get("originator_nation") or ""
-    if not nation:
-        return refuse(REFUSAL_UNLABELLED)
-    if not has_tier(tier):
-        return refuse(REFUSAL_NO_TIER)
+    gate = label_tier_refusal(labels, tier)
+    if gate is not None:
+        return refuse(gate)
+    nation = labels["originator_nation"]
 
     obj = {
         "episode_id": did,
@@ -98,7 +113,8 @@ def build_withheld(
     """A refused episode, kept with its reason (ADR-0055: never dropped).
 
     stage is "emit", "backfill" or "apply" (a raise refused before any
-    episode opened). Never refuses: everything is kept.
+    episode opened). A release never writes here: a record it still refuses
+    is already on this topic. Never refuses: everything is kept.
     """
     ep = episode or {}
     tier = tier or {}

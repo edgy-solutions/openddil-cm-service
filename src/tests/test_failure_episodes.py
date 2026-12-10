@@ -636,19 +636,26 @@ def test_label_the_feed_no_longer_states_is_not_carried_across_a_wipe(published)
     assert wiped._state["am_state"]["originator_nation"] == ""
 
 
-def test_declaration_after_a_refusal_labels_the_next_fault(published):
+def test_declaration_after_a_refusal_releases_it_and_labels_the_next_fault(published):
     """Undeclared: the first close is withheld. Once the declaration reaches
-    the feed, the next event labels the record and the next close publishes."""
+    the feed, the next event labels the record and releases the withheld
+    close with its own close time (ADR-0050 amendment, 2026-12-09); the next
+    close then publishes as usual."""
     ctx = StubCtx(key=ASSET, now_ns=_now_ns())
     _life(ctx, _feed_event())
     assert _fe(published) == [] and len(_withheld(published)) == 1
+    first = ctx._state["am_state"]["closed_episodes"][0]
 
     ctx._now_ns += 60 * 1_000_000_000
     _life(ctx, _feed_event("ATL"), event_id="e2")
 
     got = _fe(published)
-    assert len(got) == 1 and len(_withheld(published)) == 1
-    assert json.loads(got[0][2])["originator_nation"] == "ATL"
+    assert len(got) == 2 and len(_withheld(published)) == 1
+    released, nxt = (json.loads(v) for _, _, v in got)
+    assert released["cleared_at_ns"] == first["cleared_at_ns"]
+    assert released["detected_at_ns"] == first["detected_at_ns"]
+    assert released["cleared_at_ns"] < nxt["detected_at_ns"]
+    assert released["originator_nation"] == nxt["originator_nation"] == "ATL"
 
 
 def _fault_wire_event(event_id="wire-1"):
