@@ -29,3 +29,11 @@ cm_failure_episode_withheld_total = Counter(
     "Refused failure episodes kept on failure-episodes-withheld",
     ["stage", "reason"],
 )
+
+cm_failure_episode_release_total = Counter(
+    "cm_failure_episode_release_total",
+    "Closed episodes read when an asset first had both labels and a tier: "
+    "outcome released (emitted to failure-episodes) or kept (still refused, "
+    "left withheld; reason is the builder's)",
+    ["outcome", "reason"],
+)
