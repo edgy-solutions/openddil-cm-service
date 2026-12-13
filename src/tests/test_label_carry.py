@@ -273,3 +273,77 @@ def test_nothing_logs_the_body_key_or_holder(published, caplog):
     assert _BODY_B64 not in text
     assert _KEY_HEX not in text
     assert "H1" not in text
+
+
+# -- a fault that is open when the asset's first label arrives -----------------
+
+def _open_fault(ctx):
+    asyncio.run(apply_cm_event(ctx, _episode_cm_event(
+        event_id="e1", recorded_by="operator-a", source="operator_report",
+        component="tr_module", fault_code="F-1234")))
+
+
+def _close_fault(ctx):
+    ctx._now_ns += 60 * 1_000_000_000
+    asyncio.run(apply_cm_event(ctx, _resolve_cm_event()))
+
+
+def _episode_topics(published):
+    return [p[0] for p in published if p[0] in (fe.TOPIC, fe.WITHHELD_TOPIC)]
+
+
+def test_fault_opened_unlabelled_then_first_label_then_closed(published):
+    """Opened while the asset states no nation; the first nation and label
+    arrive while it is open; the close is exported under that first label."""
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event(nation="", label=None)))
+    ctx._state["am_state"].update(edge_id="edge-a", region_id="region-a")
+    _open_fault(ctx)
+    opened_at = ctx._now_ns
+    assert ctx._state["am_state"]["originator_nation"] == ""
+    assert ctx._state["am_state"]["label"] is None
+
+    ctx._now_ns += 30 * 1_000_000_000
+    asyncio.run(observe(ctx, _event()))
+    # Still open: the label arriving neither closes nor exports the fault.
+    assert _episode_topics(published) == []
+    assert len(ctx._state["am_state"]["manual_discrepancies"]) == 1
+    assert _state_payloads(published)[-1]["label"] == LABEL
+
+    _close_fault(ctx)
+    assert _episode_topics(published) == [fe.TOPIC]
+    rec = json.loads([p for p in published if p[0] == fe.TOPIC][0][2])
+    assert rec["originator_nation"] == "ATL"
+    assert rec["releasable_to"] == []
+    assert rec["label"] == LABEL
+    assert rec["fault_code"] == "F-1234"
+    # The label's arrival does not move the fault's start.
+    assert rec["detected_at_ns"] == opened_at
+    assert rec["cleared_at_ns"] == ctx._now_ns
+
+
+def test_fault_opened_with_nation_only_then_first_label_then_closed(published):
+    """Opened under a nation with no label; the same nation's first label
+    arrives while it is open; the close carries it."""
+    ctx = _labelled_ctx(label=None)
+    _open_fault(ctx)
+    assert ctx._state["am_state"]["label"] is None
+
+    asyncio.run(observe(ctx, _event()))
+    assert _episode_topics(published) == []
+
+    _close_fault(ctx)
+    assert _episode_topics(published) == [fe.TOPIC]
+    rec = json.loads([p for p in published if p[0] == fe.TOPIC][0][2])
+    assert rec["originator_nation"] == "ATL"
+    assert rec["label"] == LABEL
+
+
+def test_fault_closed_before_any_label_is_withheld_not_exported(published):
+    """The contrast: with no label by the close, nothing is exported."""
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event(nation="", label=None)))
+    ctx._state["am_state"].update(edge_id="edge-a", region_id="region-a")
+    _open_fault(ctx)
+    _close_fault(ctx)
+    assert _episode_topics(published) == [fe.WITHHELD_TOPIC]
