@@ -145,3 +145,7 @@ docker compose exec cm-service `
   NOT auto-resolve when programmatic actions occur — a maintainer must
   explicitly clear them via a future `clear_manual_discrepancy` handler
   (planned for Phase 3.5).
+
+## SBOMs
+
+CI publishes CycloneDX JSON SBOMs as workflow artifacts: `sbom-cm-service.cdx.json` (the image built by `docker-build.yml`) and `sbom-source.cdx.json` (the repository source, from `sbom.yml`). Download them from the run's Artifacts section.

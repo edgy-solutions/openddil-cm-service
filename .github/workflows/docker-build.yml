@@ -48,9 +48,25 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build cm-service
+        id: build
         uses: docker/build-push-action@v4
         with:
           context: .
           file: ./Dockerfile
           push: true
           tags: ${{ steps.tags.outputs.tags }}
+
+      - name: Generate SBOM (cm-service)
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/openddil/cm-service@${{ steps.build.outputs.digest }}
+          format: cyclonedx-json
+          output-file: sbom-cm-service.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload SBOM (cm-service)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cm-service.cdx.json
+          path: sbom-cm-service.cdx.json
