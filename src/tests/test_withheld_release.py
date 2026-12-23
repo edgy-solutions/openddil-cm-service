@@ -293,12 +293,80 @@ def test_two_table_rows_emit_two_records(published, store):
     assert len(_topic(published, fe.TOPIC)) == 2
 
 
-def test_store_not_configured_reads_no_table(published, store, monkeypatch):
+def _release_lines(caplog, text):
+    return [r for r in caplog.records
+            if "failure_episode_release " in r.getMessage()
+            and text in r.getMessage()]
+
+
+def test_store_not_configured_reads_no_table(published, store, monkeypatch, caplog):
     monkeypatch.setattr(asset_cm, "store_configured", lambda: False)
     ctx = _wiped(published, store)
-    _observe(ctx, nation=True, tier=True)
+    skipped = _released("release_skipped", "no_store")
+    with caplog.at_level("INFO"):
+        _observe(ctx, nation=True, tier=True)
     assert store["calls"] == []
     assert _topic(published, fe.TOPIC) == []
+    assert _released("release_skipped", "no_store") == skipped + 1
+    assert len(_release_lines(caplog, "skipped=no_store:1")) == 1
+    assert "withheld_catch_up_done" not in ctx._state
+
+
+def test_an_asset_that_crosses_the_gate_with_no_store_is_read_once_a_store_exists(
+        published, store, monkeypatch):
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: False)
+    ctx = _wiped(published, store)
+    rows = store["rows"]
+    _observe(ctx, nation=True, tier=True)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="still-no-store")
+    assert _topic(published, fe.TOPIC) == []
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: True)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="store-added")
+    got = _topic(published, fe.TOPIC)
+    assert len(got) == 1
+    assert json.loads(got[0][2])["detected_at_ns"] == rows[0]["episode"]["detected_at_ns"]
+    assert len(store["calls"]) == 1
+    assert ctx._state["withheld_catch_up_done"] is True
+
+
+SECRET = "planted-body-value-q7"
+
+
+def _no_line_carries(caplog, value):
+    return all(value not in r.getMessage() for r in caplog.records)
+
+
+def test_each_skipped_release_body_is_counted_under_its_own_reason(
+        published, store, caplog):
+    ctx = _unlabelled_with_closes()
+    live_row = _withheld_bodies(published)[0]
+    table_only = copy.deepcopy(live_row)
+    table_only["episode"]["detected_at_ns"] -= 1
+    table_only["episode"]["note"] = SECRET
+    store["rows"] = [SECRET, {"episode": [SECRET]}, {"episode": SECRET},
+                     live_row, table_only, copy.deepcopy(table_only)]
+    published.clear()
+    reasons = ("body_not_object", "episode_not_object", "in_live_state",
+               "duplicate_pair")
+    before = {r: _released("release_skipped", r) for r in reasons}
+    from_store = _released("released", "store")
+    with caplog.at_level("INFO"):
+        ctx._now_ns += MIN
+        _observe(ctx, nation=True, tier=True)
+    assert len(_topic(published, fe.TOPIC)) == 2
+    assert _released("released", "store") == from_store + 1
+    want = {"body_not_object": 1, "episode_not_object": 2, "in_live_state": 1,
+            "duplicate_pair": 1}
+    for r in reasons:
+        assert _released("release_skipped", r) == before[r] + want[r], r
+    lines = _release_lines(caplog, "released=2")
+    assert len(lines) == 1
+    assert ("from_store=1 skipped=body_not_object:1,duplicate_pair:1,"
+            "episode_not_object:2,in_live_state:1") in lines[0].getMessage()
+    assert caplog.records and _no_line_carries(caplog, SECRET)
+    assert ctx._state["withheld_catch_up_done"] is True
 
 
 def test_a_store_error_propagates(published, store):
@@ -505,7 +573,7 @@ def test_an_asset_passed_with_no_store_is_caught_up_once_a_store_is_configured(
 def test_each_skipped_catch_up_body_is_counted_under_its_own_reason(
         published, store, caplog):
     ctx, rows = _pre_deploy(published, store)
-    store["rows"] = ["not an object", {"episode": ["not", "an", "object"]},
+    store["rows"] = [SECRET, {"episode": [SECRET]},
                      {"episode": None}, rows[0], copy.deepcopy(rows[0])]
     before = {r: _released("catch_up_skipped", r)
               for r in ("body_not_object", "episode_not_object", "duplicate_pair")}
@@ -521,7 +589,7 @@ def test_each_skipped_catch_up_body_is_counted_under_its_own_reason(
     msg = lines[0].getMessage()
     assert ("skipped=body_not_object:1,duplicate_pair:1,episode_not_object:2"
             in msg)
-    assert "not an object" not in msg
+    assert caplog.records and _no_line_carries(caplog, SECRET)
 
 
 def test_a_catch_up_of_only_unreadable_bodies_is_logged_and_marked_done(

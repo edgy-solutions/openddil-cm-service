@@ -1115,6 +1115,14 @@ async def _release_withheld_closes(
     (discrepancy_id, detected_at_ns), with its own close time. Not repeated:
     the gate cannot close again, and the publishes are journaled.
 
+    Each store body read but not emitted is counted under release_skipped
+    with its own reason: body_not_object, episode_not_object, in_live_state
+    (its pair was already read from live state) or duplicate_pair (a second
+    row with one pair). With no store configured the table is not read,
+    release_skipped is counted with reason no_store, and the catch-up key is
+    not set: the catch-up reads the table on the asset's first run once a
+    store is configured.
+
     Returns the number released.
     """
     seen: set[tuple[str, int]] = set()
@@ -1128,8 +1136,17 @@ async def _release_withheld_closes(
             released += 1
             cm_failure_episode_release_total.labels(
                 outcome="released", reason="").inc()
+    live_pairs = set(seen)
     stored_released = 0
-    if store_configured():
+    skipped: dict[str, int] = {}
+
+    def _skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+        cm_failure_episode_release_total.labels(
+            outcome="release_skipped", reason=reason).inc()
+
+    has_store = store_configured()
+    if has_store:
         dsn = _store_dsn
         reasons = sorted(fe.RELEASABLE_REASONS)
 
@@ -1138,12 +1155,20 @@ async def _release_withheld_closes(
 
         bodies = await ctx.run("restore-withheld-closes", _read_withheld)
         for body in bodies or []:
-            ep = body.get("episode") if isinstance(body, dict) else None
+            if not isinstance(body, dict):
+                _skip("body_not_object")
+                continue
+            ep = body.get("episode")
             if not isinstance(ep, dict):
+                _skip("episode_not_object")
                 continue
             ident = (ep.get("discrepancy_id") or "",
                      int(ep.get("detected_at_ns") or 0))
+            if ident in live_pairs:
+                _skip("in_live_state")
+                continue
             if ident in seen:
+                _skip("duplicate_pair")
                 continue
             seen.add(ident)
             if await _emit_failure_episode(ctx, record, ep, release=True):
@@ -1151,13 +1176,19 @@ async def _release_withheld_closes(
                 stored_released += 1
                 cm_failure_episode_release_total.labels(
                     outcome="released", reason="store").inc()
-    if seen:
+    else:
+        _skip("no_store")
+    if seen or skipped:
         logger.info(
             "failure_episode_release asset_id=%s released=%d kept=%d "
-            "from_store=%d",
+            "from_store=%d skipped=%s",
             record.asset_id, released, len(seen) - released, stored_released,
+            ",".join(f"{k}:{v}" for k, v in sorted(skipped.items())) or "0",
         )
-    ctx.set(_KEY_WITHHELD_CATCH_UP, True)
+    if has_store:
+        # Only once the table has been read: with no store the catch-up
+        # stays owed, so a store configured later is still read.
+        ctx.set(_KEY_WITHHELD_CATCH_UP, True)
     return released
 
 
