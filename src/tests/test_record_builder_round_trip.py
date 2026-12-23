@@ -197,3 +197,19 @@ def test_detector_catches_a_builder_that_misses_a_field():
     assert getattr(back, "added_field", sentinel) != "added-value"
     assert not (getattr(back, "added_field", sentinel)
                 == getattr(r, "added_field"))
+
+
+def _optional_fields() -> list[str]:
+    return [f"{cls.__name__}.{name}"
+            for cls in _CLASSES
+            for name, tp in typing.get_type_hints(cls).items()
+            if _is_union(tp) and type(None) in typing.get_args(tp)]
+
+
+def test_no_optional_field_is_left_without_a_none_case():
+    """The filler fills an optional field with its inner type, so the None
+    branch of `_dict_to_record` is never exercised by the cases above. No
+    field is optional today. One that becomes optional fails here until a
+    case round-trips it as None and is added to this list."""
+    with_none_case: list[str] = []
+    assert sorted(set(_optional_fields()) - set(with_none_case)) == []
