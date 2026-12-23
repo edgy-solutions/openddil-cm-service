@@ -174,6 +174,49 @@ def test_same_nation_with_a_new_label_replaces_it(published):
     assert ctx._state["am_state"]["label"] == other
 
 
+@pytest.mark.parametrize("bad", [
+    {"policy": "p", "v": 1, "key": 5, "body": "b"},
+    {"policy": "p", "v": 1, "key": "", "body": "b"},
+], ids=["non-string-key", "empty-key"])
+def test_unusable_key_label_is_not_carried(published, bad):
+    # First event: nothing to carry, and no label key on the wire.
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event(label=bad)))
+    assert ctx._state["am_state"]["label"] is None
+    assert "label" not in _state_payloads(published)[-1]
+    assert "label" not in _tactical_data(published)[-1]
+
+
+@pytest.mark.parametrize("bad", [
+    {"policy": "p", "v": 1, "key": 5, "body": "b"},
+    {"policy": "p", "v": 1, "key": "", "body": "b"},
+], ids=["non-string-key", "empty-key"])
+def test_unusable_key_label_does_not_replace_a_held_one(published, bad):
+    # Same nation: an unusable label counts as no label, so the held one stays.
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event()))
+    asyncio.run(observe(ctx, _event(nation="ATL", label=bad)))
+    assert ctx._state["am_state"]["label"] == LABEL
+    assert _state_payloads(published)[-1]["label"] == LABEL
+    # New nation: it also counts as no label, so the held body is cleared.
+    asyncio.run(observe(ctx, _event(nation="BDR", label=bad)))
+    assert ctx._state["am_state"]["label"] is None
+    assert "label" not in _state_payloads(published)[-1]
+
+
+def test_nationless_event_with_a_label_alone_is_ignored(published):
+    # No nation stated: the label is not touched, held or not.
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _event(nation="", label=LABEL)))
+    assert ctx._state["am_state"]["label"] is None
+    assert "label" not in _state_payloads(published)[-1]
+    asyncio.run(observe(ctx, _event()))
+    other = dict(LABEL, key="lk2:" + "d" * 64)
+    asyncio.run(observe(ctx, _event(nation="", label=other)))
+    assert ctx._state["am_state"]["label"] == LABEL
+    assert ctx._state["am_state"]["originator_nation"] == "ATL"
+
+
 def test_first_nation_without_a_label_sets_none(published):
     ctx = StubCtx(key=ASSET, now_ns=_now_ns())
     asyncio.run(observe(ctx, _event(label=None)))
