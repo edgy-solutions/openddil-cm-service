@@ -95,3 +95,18 @@ def test_recheck_without_record_returns_and_schedules_nothing():
     asyncio.run(recheck_compliance(ctx, {}))
     assert ctx.scheduled == []
     assert asset_cm._KEY_NEXT_RECHECK not in ctx._state
+
+
+def test_a_stored_time_in_the_past_left_by_the_old_code_does_not_block():
+    # The code before the fix never cleared the key when a recheck fired, so
+    # an asset can hold a stored next-recheck time that has already passed.
+    # Its next observe must schedule a recheck: a stored time at or before
+    # now counts as no recheck pending.
+    ctx = StubCtx(key=KEY, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    ctx.scheduled.clear()
+    ctx._now_ns += W_NS + 60 * 1_000_000_000
+    ctx.set(asset_cm._KEY_NEXT_RECHECK, ctx._now_ns - 1_000_000_000)
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    assert len(_rechecks(ctx)) == 1
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] > ctx._now_ns
