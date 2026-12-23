@@ -54,3 +54,83 @@ def test_unmatched_finding_keeps_now():
     current = [_rec("new", ["baseline:B1", "slot:S2"], 9000)]
     _carry_detection_times(previous, current)
     assert current[0].detected_at_ns == 9000
+
+
+# -- the real recompute path, in process ------------------------------------
+
+import asyncio
+import copy
+
+import pytest
+
+from baselines.loader import make_registry
+from events import asset_cm
+from events.asset_cm import _dict_to_record, _reanalyze, observe
+from tests.test_asset_cm import (
+    REAL_BASELINES_DIR, StubCtx, _now_ns, _silver_event_dict,
+)
+
+OLD_SHARED = "old-shared-missing-ci-id"
+
+
+@pytest.fixture(autouse=True)
+def _registry():
+    asset_cm.set_baseline_registry(make_registry(REAL_BASELINES_DIR))
+    asset_cm.set_kafka_publisher(lambda t, k, v: None)
+    yield
+    asset_cm.set_baseline_registry(None)
+    asset_cm.set_kafka_publisher(None)
+
+
+def _observed_record():
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    return _dict_to_record(copy.deepcopy(ctx._state["am_state"]))
+
+
+def test_recompute_carries_detection_time_across_the_id_change():
+    """Previous stored list holds every missing-CI finding under one shared
+    id; the recompute gives each its own id and keeps the first-detected time."""
+    rec = _observed_record()
+    ci = [d for d in rec.discrepancies if d.type == disc.DISCREPANCY_MISSING_CI]
+    assert len(ci) >= 2
+    fresh_ids = {d.discrepancy_id for d in ci}
+    for d in rec.discrepancies:
+        d.detected_at_ns = 1000
+        if d.type == disc.DISCREPANCY_MISSING_CI:
+            d.discrepancy_id = OLD_SHARED
+    now = rec.discrepancies[0].detected_at_ns + 5_000_000_000_000
+
+    out = _reanalyze(rec, now_ns=now)
+
+    out_ci = [d for d in out.discrepancies
+              if d.type == disc.DISCREPANCY_MISSING_CI]
+    assert len(out_ci) == len(ci)
+    assert {d.discrepancy_id for d in out_ci} == fresh_ids
+    assert OLD_SHARED not in {d.discrepancy_id for d in out.discrepancies}
+    assert [d.detected_at_ns for d in out_ci] == [1000] * len(ci)
+
+
+def test_second_pass_does_not_cross_types():
+    """A leftover previous finding of one type is never paired with a current
+    finding of another type, even when their advisory inputs are equal."""
+    rec = _observed_record()
+    mods = [d for d in rec.discrepancies
+            if d.type != disc.DISCREPANCY_MISSING_CI]
+    assert mods
+    target = mods[0]
+    stale = _rec("old-shared", list(target.advisory_provenance.inputs), 1000)
+    assert stale.type == disc.DISCREPANCY_MISSING_CI != target.type
+    # Previous list: only the stale CI-typed finding; every id differs from
+    # the current ones, so the first pass matches nothing.
+    rec.discrepancies = [stale]
+    now = 9_000_000_000_000_000_000
+
+    out = _reanalyze(rec, now_ns=now)
+
+    got = [d for d in out.discrepancies if d.type == target.type
+           and list(d.advisory_provenance.inputs)
+           == list(target.advisory_provenance.inputs)]
+    assert got
+    assert all(d.detected_at_ns != 1000 for d in got)
+    assert all(d.detected_at_ns == now for d in got)
