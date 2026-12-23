@@ -222,11 +222,13 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
+    # Scheduled first, so a release that raises (store down) cannot leave
+    # the asset with no recheck.
+    await _schedule_next_recheck(ctx, record, now_ns)
     if not exportable_before and _exportable(record):
         await _release_withheld_closes(ctx, record)
     elif exportable_before:
         await _catch_up_withheld_closes(ctx, record)
-    await _schedule_next_recheck(ctx, record, now_ns)
 
 
 @asset_cm.handler(
@@ -297,8 +299,10 @@ async def recheck_compliance(ctx: restate.ObjectContext, _: dict | None = None) 
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
-    await _catch_up_withheld_closes(ctx, record)
+    # Scheduled first, so a catch-up that raises (store down) cannot leave
+    # the asset with no recheck.
     await _schedule_next_recheck(ctx, record, now_ns)
+    await _catch_up_withheld_closes(ctx, record)
 
 
 @asset_cm.handler("decommission")
@@ -1173,6 +1177,13 @@ async def _catch_up_withheld_closes(
     published when it closed or refused for its own reason. A close in both
     is emitted from live state. Each identity pair is emitted at most once.
 
+    With no store configured the catch-up is skipped and counted
+    (catch_up_skipped, no_store) on every run, and the key is not set: the
+    asset is caught up on its first run once a store is configured. Each
+    body read but not emitted is counted under catch_up_skipped with its own
+    reason (body_not_object, episode_not_object, duplicate_pair); a close the
+    builder still refuses is counted as kept with the builder's reason.
+
     Returns the number released.
     """
     if await ctx.get(_KEY_WITHHELD_CATCH_UP, type_hint=bool):
@@ -1181,11 +1192,11 @@ async def _catch_up_withheld_closes(
         return 0
     if not store_configured():
         logger.info(
-            "failure_episode_catch_up asset_id=%s skipped=no_store",
+            "failure_episode_catch_up asset_id=%s skipped=no_store "
+            "(not marked done; runs again once a store is configured)",
             record.asset_id)
         cm_failure_episode_release_total.labels(
             outcome="catch_up_skipped", reason="no_store").inc()
-        ctx.set(_KEY_WITHHELD_CATCH_UP, True)
         return 0
     dsn = _store_dsn
     reasons = sorted(fe.RELEASABLE_REASONS)
@@ -1200,13 +1211,25 @@ async def _catch_up_withheld_closes(
     }
     seen: set[tuple[str, int]] = set()
     released = 0
+    skipped: dict[str, int] = {}
+
+    def _skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+        cm_failure_episode_release_total.labels(
+            outcome="catch_up_skipped", reason=reason).inc()
+
     for body in bodies or []:
-        ep = body.get("episode") if isinstance(body, dict) else None
+        if not isinstance(body, dict):
+            _skip("body_not_object")
+            continue
+        ep = body.get("episode")
         if not isinstance(ep, dict):
+            _skip("episode_not_object")
             continue
         ident = (ep.get("discrepancy_id") or "",
                  int(ep.get("detected_at_ns") or 0))
         if ident in seen:
+            _skip("duplicate_pair")
             continue
         seen.add(ident)
         if await _emit_failure_episode(
@@ -1214,10 +1237,12 @@ async def _catch_up_withheld_closes(
             released += 1
             cm_failure_episode_release_total.labels(
                 outcome="released", reason="catch_up").inc()
-    if seen:
+    if seen or skipped:
         logger.info(
-            "failure_episode_catch_up asset_id=%s released=%d kept=%d",
+            "failure_episode_catch_up asset_id=%s released=%d kept=%d "
+            "skipped=%s",
             record.asset_id, released, len(seen) - released,
+            ",".join(f"{k}:{v}" for k, v in sorted(skipped.items())) or "0",
         )
     ctx.set(_KEY_WITHHELD_CATCH_UP, True)
     return released

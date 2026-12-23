@@ -34,8 +34,11 @@ cm_failure_episode_release_total = Counter(
     "cm_failure_episode_release_total",
     "Closed episodes read when an asset first had both labels and a tier: "
     "outcome released (emitted to failure-episodes) or kept (still refused, "
-    "left withheld; reason is the builder's). Outcomes released and "
-    "catch_up_skipped with reason catch_up / no_store count the one-time "
-    "catch-up of closes withheld before the deploy",
+    "left withheld; reason is the builder's, for the transition release and "
+    "the catch-up alike). The one-time catch-up of closes withheld before "
+    "the deploy counts released with reason catch_up, and catch_up_skipped "
+    "with reason no_store (every run while no store is configured; the "
+    "catch-up is not marked done), body_not_object, episode_not_object or "
+    "duplicate_pair",
     ["outcome", "reason"],
 )

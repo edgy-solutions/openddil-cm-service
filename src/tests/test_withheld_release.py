@@ -460,7 +460,13 @@ def test_two_table_rows_with_one_identity_pair_are_caught_up_once(published, sto
     assert len(_topic(published, fe.TOPIC)) == 1
 
 
-def test_the_catch_up_without_a_store_reads_and_publishes_nothing_and_runs_once(
+def _skip_lines(caplog, reason):
+    return [r for r in caplog.records
+            if "failure_episode_catch_up" in r.getMessage()
+            and reason in r.getMessage()]
+
+
+def test_the_catch_up_without_a_store_reads_and_publishes_nothing_and_stays_owed(
         published, store, monkeypatch, caplog):
     ctx, _ = _pre_deploy(published, store)
     monkeypatch.setattr(asset_cm, "store_configured", lambda: False)
@@ -471,11 +477,89 @@ def test_the_catch_up_without_a_store_reads_and_publishes_nothing_and_runs_once(
             _observe(ctx, nation=True, tier=True, event_id=f"n{i}")
     assert store["calls"] == []
     assert _topic(published, fe.TOPIC) == []
-    assert len([r for r in caplog.records
-                if "failure_episode_catch_up" in r.getMessage()
-                and "skipped=no_store" in r.getMessage()]) == 1
-    assert _released("catch_up_skipped", "no_store") == skipped + 1
+    assert len(_skip_lines(caplog, "skipped=no_store")) == 2
+    assert _released("catch_up_skipped", "no_store") == skipped + 2
+    assert KEY not in ctx._state
+
+
+def test_an_asset_passed_with_no_store_is_caught_up_once_a_store_is_configured(
+        published, store, monkeypatch):
+    ctx, rows = _pre_deploy(published, store)
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: False)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="no-store")
+    asyncio.run(asset_cm.recheck_compliance(ctx, {}))
+    assert _topic(published, fe.TOPIC) == []
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: True)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="store-added")
+    got = _topic(published, fe.TOPIC)
+    assert len(got) == 1
+    assert json.loads(got[0][2])["detected_at_ns"] == rows[0]["episode"]["detected_at_ns"]
+    assert len(store["calls"]) == 1 and ctx._state[KEY] is True
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="after")
+    assert len(_topic(published, fe.TOPIC)) == 1 and len(store["calls"]) == 1
+
+
+def test_each_skipped_catch_up_body_is_counted_under_its_own_reason(
+        published, store, caplog):
+    ctx, rows = _pre_deploy(published, store)
+    store["rows"] = ["not an object", {"episode": ["not", "an", "object"]},
+                     {"episode": None}, rows[0], copy.deepcopy(rows[0])]
+    before = {r: _released("catch_up_skipped", r)
+              for r in ("body_not_object", "episode_not_object", "duplicate_pair")}
+    with caplog.at_level("INFO"):
+        ctx._now_ns += MIN
+        _observe(ctx, nation=True, tier=True, event_id="next")
+    assert len(_topic(published, fe.TOPIC)) == 1
+    assert _released("catch_up_skipped", "body_not_object") == before["body_not_object"] + 1
+    assert _released("catch_up_skipped", "episode_not_object") == before["episode_not_object"] + 2
+    assert _released("catch_up_skipped", "duplicate_pair") == before["duplicate_pair"] + 1
+    lines = _skip_lines(caplog, "released=1")
+    assert len(lines) == 1
+    msg = lines[0].getMessage()
+    assert ("skipped=body_not_object:1,duplicate_pair:1,episode_not_object:2"
+            in msg)
+    assert "not an object" not in msg
+
+
+def test_a_catch_up_of_only_unreadable_bodies_is_logged_and_marked_done(
+        published, store, caplog):
+    ctx, _ = _pre_deploy(published, store)
+    store["rows"] = [42]
+    with caplog.at_level("INFO"):
+        ctx._now_ns += MIN
+        _observe(ctx, nation=True, tier=True, event_id="next")
+    assert _topic(published, fe.TOPIC) == []
+    assert len(_skip_lines(caplog, "skipped=body_not_object:1")) == 1
     assert ctx._state[KEY] is True
+
+
+@pytest.mark.parametrize("via", ["observe", "recheck"])
+def test_a_failing_catch_up_still_schedules_the_next_recheck(published, store, via):
+    ctx, _ = _pre_deploy(published, store)
+    ctx._state.pop("next_recheck_ns", None)
+    ctx.scheduled.clear()
+    store["error"] = RuntimeError("store down")
+    ctx._now_ns += MIN
+    with pytest.raises(RuntimeError, match="store down"):
+        if via == "observe":
+            _observe(ctx, nation=True, tier=True, event_id="next")
+        else:
+            asyncio.run(asset_cm.recheck_compliance(ctx, {}))
+    assert [s["handler"] for s in ctx.scheduled] == ["recheck_compliance"]
+    assert KEY not in ctx._state
+
+
+def test_a_failing_transition_release_still_schedules_the_next_recheck(
+        published, store):
+    ctx = _wiped(published, store)
+    ctx.scheduled.clear()
+    store["error"] = RuntimeError("store down")
+    with pytest.raises(RuntimeError, match="store down"):
+        _observe(ctx, nation=True, tier=True)
+    assert [s["handler"] for s in ctx.scheduled] == ["recheck_compliance"]
 
 
 def test_a_catch_up_store_error_propagates_and_leaves_the_key_unset(published, store):
