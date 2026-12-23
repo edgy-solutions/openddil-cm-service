@@ -347,3 +347,69 @@ def test_fault_closed_before_any_label_is_withheld_not_exported(published):
     _open_fault(ctx)
     _close_fault(ctx)
     assert _episode_topics(published) == [fe.WITHHELD_TOPIC]
+
+
+# -- label sequences across an open fault and its close ---------------------
+
+def _exported(published):
+    return [json.loads(p[2]) for p in published if p[0] == fe.TOPIC]
+
+
+def test_label_replaced_under_same_nation_while_open_exports_the_new_one(published):
+    other = dict(LABEL, key="lk2:" + "e" * 64)
+    ctx = _labelled_ctx()
+    _open_fault(ctx)
+    asyncio.run(observe(ctx, _event(nation="ATL", label=other)))
+    assert _episode_topics(published) == []
+    _close_fault(ctx)
+    got = _exported(published)
+    assert len(got) == 1
+    assert got[0]["originator_nation"] == "ATL"
+    assert got[0]["label"] == other
+
+
+def test_later_event_without_a_label_keeps_it_on_the_close(published):
+    ctx = _labelled_ctx()
+    _open_fault(ctx)
+    asyncio.run(observe(ctx, _event(nation="ATL", label=None)))
+    asyncio.run(observe(ctx, _event(nation="", label=None)))
+    _close_fault(ctx)
+    got = _exported(published)
+    assert len(got) == 1
+    assert got[0]["label"] == LABEL
+
+
+def test_nation_change_while_open_takes_the_new_nations_label(published):
+    other = dict(LABEL, key="lk2:" + "f" * 64)
+    ctx = _labelled_ctx()
+    _open_fault(ctx)
+    asyncio.run(observe(ctx, _event(nation="BDR", label=other)))
+    _close_fault(ctx)
+    got = _exported(published)
+    assert len(got) == 1
+    assert got[0]["originator_nation"] == "BDR"
+    assert got[0]["label"] == other
+
+
+def test_nation_change_without_a_label_exports_under_the_new_nation_unlabelled(published):
+    # The nation decides export; the body is cleared by the change, so the
+    # record carries the new nation and no label key.
+    ctx = _labelled_ctx()
+    _open_fault(ctx)
+    asyncio.run(observe(ctx, _event(nation="BDR", label=None)))
+    _close_fault(ctx)
+    got = _exported(published)
+    assert len(got) == 1
+    assert got[0]["originator_nation"] == "BDR"
+    assert "label" not in got[0]
+
+
+def test_close_with_a_refused_key_label_exports_it_as_is(published):
+    ctx = _labelled_ctx(label=REFUSED)
+    _open_fault(ctx)
+    _close_fault(ctx)
+    got = _exported(published)
+    assert len(got) == 1
+    assert got[0]["originator_nation"] == "ATL"
+    assert got[0]["label"] == REFUSED
+    assert _episode_topics(published) == [fe.TOPIC]
