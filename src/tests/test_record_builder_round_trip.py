@@ -16,6 +16,7 @@ import json
 import sys
 import types
 import typing
+import zlib
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,12 @@ def _is_union(tp) -> bool:
     return typing.get_origin(tp) in (typing.Union, types.UnionType)
 
 
+def _number(cls, name: str) -> int:
+    """A non-zero number that differs from field to field, so a field read
+    back from another field's key is seen."""
+    return 1 + zlib.crc32(f"{cls.__name__}.{name}".encode()) % 100_000
+
+
 def _value_for(tp, cls, name: str):
     """A non-default value chosen from the resolved type alone."""
     if _is_union(tp):
@@ -45,9 +52,9 @@ def _value_for(tp, cls, name: str):
     elif tp is str:
         return f"{cls.__name__}.{name}-value"
     elif tp is int:
-        return 7
+        return _number(cls, name)
     elif tp is float:
-        return 0.5
+        return _number(cls, name) + 0.5
     else:
         origin, args = typing.get_origin(tp), typing.get_args(tp)
         if origin is list and len(args) == 1:
@@ -123,6 +130,16 @@ def test_field_survives_round_trip(name):
     back = asset_cm._dict_to_record(asset_cm._record_to_dict(r))
     assert getattr(back, name) == getattr(r, name), (
         f"AsMaintainedRecord.{name} did not survive _dict_to_record")
+
+
+def test_numbers_differ_from_field_to_field():
+    """Two number fields with the same value would hide one read back from
+    the other's key."""
+    for cls in _CLASSES:
+        inst = filled(cls)
+        numbers = [getattr(inst, f.name) for f in dataclasses.fields(cls)
+                   if type(getattr(inst, f.name)) in (int, float)]
+        assert len(set(numbers)) == len(numbers), cls.__name__
 
 
 def test_whole_record_round_trips():
