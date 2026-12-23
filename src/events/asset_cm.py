@@ -10,7 +10,7 @@ Restate-scheduled re-evaluation timers.
 Handlers:
   observe(silver_event_dict)        — telemetry arrival from raw-sensor-stream
   apply_cm_event(cm_event_dict)     — explicit CM action from cm-events
-  recheck_compliance(_)             — scheduled callback to catch overdue mods
+  recheck_compliance(arg)           — scheduled callback to catch overdue mods
   mark_stale(_)                     — scheduled callback for staleness
 
 Inputs arrive as plain dicts via Kafka subscriptions on the Restate side.
@@ -19,7 +19,7 @@ analyzer wants, calling the analyzer, persisting, and emitting outputs.
 
 Durable state keys on the object (one per asset_id):
   am_state          — dict form of AsMaintainedRecord
-  next_recheck_ns   — int, unix ns of the next scheduled recheck (debounce)
+  next_recheck_ns   — int, unix ns at which the pending recheck fires (debounce)
 """
 from __future__ import annotations
 
@@ -93,6 +93,8 @@ STALENESS_WINDOW_S = int(os.getenv("CM_STALENESS_WINDOW_S", str(15 * 60)))
 # Floor for scheduled rechecks. Don't schedule sooner than this even if a
 # due date is immediately past; protects against tight reschedule loops.
 RECHECK_MIN_DELAY_S = int(os.getenv("CM_RECHECK_MIN_DELAY_S", "30"))
+# The recheck argument key carrying the fire time it was stored under.
+_ARG_FIRE_NS = "fire_ns"
 
 # Restate state keys (constants to avoid stringly-typed typos).
 _KEY_AM_STATE = "am_state"
@@ -264,15 +266,28 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
 
 
 @asset_cm.handler("recheck_compliance")
-async def recheck_compliance(ctx: restate.ObjectContext, _: dict | None = None) -> None:
+async def recheck_compliance(ctx: restate.ObjectContext, arg: dict | None = None) -> None:
     """Scheduled callback. Re-runs the analyzer without any new input —
-    used to catch mods that became overdue while no telemetry arrived."""
+    used to catch mods that became overdue while no telemetry arrived.
+
+    A recheck carries the fire time it was stored under. When the stored
+    time is a different one still in the future, another recheck has
+    replaced this one: it still runs the analyzer, but it leaves the stored
+    time alone and schedules nothing, so only one chain of rechecks goes
+    on. A recheck sent with no fire time (before this field existed) is
+    handled as the live one."""
     asset_id = ctx.key()
     now_ns = await _now_ns(ctx)
 
-    # This recheck has fired, so it no longer counts as pending: clear the
-    # debounce marker or it would suppress every later schedule.
-    ctx.clear(_KEY_NEXT_RECHECK)
+    fired_ns = (arg or {}).get(_ARG_FIRE_NS)
+    existing = await ctx.get(_KEY_NEXT_RECHECK, type_hint=int)
+    replaced = (isinstance(fired_ns, int) and not isinstance(fired_ns, bool)
+                and existing is not None and existing != fired_ns
+                and existing > now_ns)
+    if not replaced:
+        # This recheck has fired, so it no longer counts as pending: clear
+        # the debounce marker or it would suppress every later schedule.
+        ctx.clear(_KEY_NEXT_RECHECK)
 
     stored = await ctx.get(_KEY_AM_STATE, type_hint=dict)
     if stored is None:
@@ -290,7 +305,8 @@ async def recheck_compliance(ctx: restate.ObjectContext, _: dict | None = None) 
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
-    await _schedule_next_recheck(ctx, record, now_ns)
+    if not replaced:
+        await _schedule_next_recheck(ctx, record, now_ns)
 
 
 @asset_cm.handler("decommission")
@@ -1135,22 +1151,29 @@ async def _schedule_next_recheck(
         return
 
     target_ns = min(candidates)
-    # Floor the delay
-    delay_s = max(RECHECK_MIN_DELAY_S, (target_ns - now_ns) // 1_000_000_000)
+    # Floor the delay. The stored time is when the recheck really fires,
+    # after the floor, not the target: storing the target let an observe
+    # inside the floor's window see a time already past and send a second
+    # recheck, which then kept its own chain going.
+    delay_s = int(max(RECHECK_MIN_DELAY_S, (target_ns - now_ns) // 1_000_000_000))
+    fire_ns = now_ns + delay_s * 1_000_000_000
 
     # Debounce: if a recheck is still pending (stored time in the future)
-    # at or before the target, skip. A stored time at or before now has
-    # already fired and counts as no recheck pending.
+    # at or before this one's fire time, skip. A stored time at or before
+    # now counts as no recheck pending. A pending recheck that fires later
+    # than this one would is not skipped: the earlier one is sent and
+    # becomes the stored one, and the later one, when it fires, schedules
+    # nothing (see recheck_compliance).
     existing = await ctx.get(_KEY_NEXT_RECHECK, type_hint=int)
-    if existing and now_ns < existing <= target_ns:
+    if existing and now_ns < existing <= fire_ns:
         return
 
-    ctx.set(_KEY_NEXT_RECHECK, target_ns)
+    ctx.set(_KEY_NEXT_RECHECK, fire_ns)
     ctx.object_send(
         recheck_compliance,
         key=record.asset_id,
-        arg={},
-        send_delay=timedelta(seconds=int(delay_s)),
+        arg={_ARG_FIRE_NS: fire_ns},
+        send_delay=timedelta(seconds=delay_s),
     )
 
 

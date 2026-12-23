@@ -110,3 +110,46 @@ def test_a_stored_time_in_the_past_left_by_the_old_code_does_not_block():
     asyncio.run(observe(ctx, _silver_event_dict()))
     assert len(_rechecks(ctx)) == 1
     assert ctx._state[asset_cm._KEY_NEXT_RECHECK] > ctx._now_ns
+
+
+def test_two_observes_inside_the_floor_window_send_one_recheck(monkeypatch):
+    # The target falls inside the delay floor, so the recheck fires later
+    # than the target. A second observe between the target and the fire
+    # time must see the first recheck as pending and send no second one.
+    monkeypatch.setattr(asset_cm, "STALENESS_WINDOW_S", 10)
+    floor_s = asset_cm.RECHECK_MIN_DELAY_S
+    assert floor_s > 15
+    ctx = StubCtx(key=KEY, now_ns=_now_ns())
+    start = ctx._now_ns
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    assert len(_rechecks(ctx)) == 1
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] == start + floor_s * 1_000_000_000
+    ctx._now_ns += 15 * 1_000_000_000
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    assert len(_rechecks(ctx)) == 1
+
+
+def test_a_replaced_recheck_schedules_nothing_and_keeps_the_stored_time():
+    ctx = StubCtx(key=KEY, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    (send,) = _rechecks(ctx)
+    stored = ctx._state[asset_cm._KEY_NEXT_RECHECK]
+    assert send["arg"] == {asset_cm._ARG_FIRE_NS: stored}
+    # A recheck stored under another, earlier time fires while this one is
+    # still pending: it has been replaced, so it starts no chain of its own.
+    ctx._now_ns += 60 * 1_000_000_000
+    asyncio.run(recheck_compliance(ctx, {asset_cm._ARG_FIRE_NS: ctx._now_ns}))
+    assert len(_rechecks(ctx)) == 1
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] == stored
+
+
+def test_the_live_recheck_clears_and_schedules_its_successor():
+    ctx = StubCtx(key=KEY, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    (send,) = _rechecks(ctx)
+    # It runs while the asset is still active, so a staleness check is
+    # still ahead and the successor has a time to fire at.
+    ctx._now_ns += 60 * 1_000_000_000
+    asyncio.run(recheck_compliance(ctx, send["arg"]))
+    assert len(_rechecks(ctx)) == 2
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] > ctx._now_ns
