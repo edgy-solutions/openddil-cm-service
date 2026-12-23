@@ -18,8 +18,13 @@ not an exact event tally.
 The input-handled gauge is different: it is set only after the handler body
 has returned, so a crashed or retried invocation does not move it before the
 work is done. A retry that then succeeds sets it once more, at its own end.
+It is labelled by handler and by the edge that fed the message. A series
+appears when its first message from that edge is handled; it is absent before
+that, and after a restart until the next message from that edge.
 """
 from __future__ import annotations
+
+import re
 
 from prometheus_client import Counter, Gauge
 
@@ -37,9 +42,26 @@ cm_failure_episode_withheld_total = Counter(
 cm_input_last_handled_timestamp_seconds = Gauge(
     "cm_input_last_handled_timestamp_seconds",
     "Wall-clock time (Unix seconds) at which the handler last returned "
-    "normally for a message; 0 means none handled since start",
-    ["handler"],
+    "normally for a message from this edge",
+    ["handler", "edge"],
 )
-# Create both series now so they export at 0 before the first message.
-cm_input_last_handled_timestamp_seconds.labels(handler="observe")
-cm_input_last_handled_timestamp_seconds.labels(handler="apply_cm_event")
+
+INPUT_EDGE_LABEL_CAP = 64
+_EDGE_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,62}")
+_seen_input_edges: set[str] = set()
+
+
+def input_edge_label(value) -> str:
+    """Bound the `edge` label of the input gauge.
+
+    Returns "unknown" for a value that is not a well-formed edge id, and
+    "other" once INPUT_EDGE_LABEL_CAP distinct edges have been seen.
+    """
+    if not isinstance(value, str) or not _EDGE_LABEL_RE.fullmatch(value):
+        return "unknown"
+    if value in _seen_input_edges:
+        return value
+    if len(_seen_input_edges) >= INPUT_EDGE_LABEL_CAP:
+        return "other"
+    _seen_input_edges.add(value)
+    return value

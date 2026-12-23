@@ -41,7 +41,7 @@ openddil-cm-service/
 | `recheck_compliance()` | Self-scheduled via `ctx.object_send(send_delay=...)` | Re-run analyzer; transition to STALE if telemetry stopped; fire overdue-mod alerts |
 | `decommission(reason)` | Operator-invoked | Set `LIFECYCLE_DECOMMISSIONED`; stop scheduling rechecks |
 
-The gauge `cm_input_last_handled_timestamp_seconds{handler}` holds the Unix time at which `observe` or `apply_cm_event` last returned normally for a message, dropped messages included. It is set after the handler body returns, so a raising invocation does not move it. It exports 0 until the first message is handled.
+The gauge `cm_input_last_handled_timestamp_seconds{handler,edge}` holds the Unix time at which `observe` or `apply_cm_event` last returned normally for a message from that edge, dropped messages included. Each handler is subscribed once per edge cluster, so the `edge` label tells a live edge from a stalled one. For `observe` the edge is the one named in the message's provenance; for `apply_cm_event` it is the stored record's edge, since a CM event names none. The label is `unknown` when the edge is absent or malformed, and `other` once 64 distinct edges have been seen. The gauge is set after the handler body returns, so a raising invocation does not move it. A series is absent until its first message from that edge, and a restart clears every series (absent, not 0) until the next message. A reader can tell "never since start" (series absent) from "long ago" (an old value), and can compare with `process_start_time_seconds`.
 
 ## Lifecycle states
 

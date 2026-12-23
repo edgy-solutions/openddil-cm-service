@@ -141,9 +141,10 @@ def _now_ns(iso: str = "2026-05-12T12:00:00Z") -> int:
 def _silver_event_dict(
     asset_id: str = "dis:1:1:4773",
     platform_variant: str = "M1A2-SEPv3",
+    edge_id: str | None = None,
 ) -> dict:
     """ProtobufToDict-shaped Silver event (camelCase per default proto JSON)."""
-    return {
+    event = {
         "eventId": "test-evt-1",
         "asset": {
             "assetId": asset_id,
@@ -156,16 +157,21 @@ def _silver_event_dict(
         },
         "schemaRevision": 1,
     }
+    if edge_id is not None:
+        event["provenance"]["edgeId"] = edge_id
+    return event
 
 
-def _removal_event_dict(asset_id: str = "dis:1:1:4773") -> dict:
+def _removal_event_dict(
+    asset_id: str = "dis:1:1:4773", edge_id: str | None = None,
+) -> dict:
     """A DIS Remove Entity PDU decoded to the Silver event shape: no
     kinematics, no platform_variant, operational_state.operational_status
     = OPERATIONAL_STATUS_REMOVED. This is the shape `_decode_silver_event`
     produces for protobuf-binary input (MessageToDict camelCase, enum
     rendered as its NAME string) — see asset_cm._is_removal's docstring
     for the other shapes the guard also has to tolerate."""
-    return {
+    event = {
         "eventId": "test-evt-removal",
         "asset": {
             "assetId": asset_id,
@@ -179,6 +185,9 @@ def _removal_event_dict(asset_id: str = "dis:1:1:4773") -> dict:
         },
         "schemaRevision": 1,
     }
+    if edge_id is not None:
+        event["provenance"]["edgeId"] = edge_id
+    return event
 
 
 # ---------------------------------------------------------------------------
@@ -284,44 +293,41 @@ def test_observe_removal_for_unknown_asset_is_dropped(install_registry_and_publi
 # cm_input_last_handled_timestamp_seconds
 # ---------------------------------------------------------------------------
 
-def _gauge(handler: str) -> float:
-    import metrics
-    return metrics.cm_input_last_handled_timestamp_seconds.labels(
-        handler=handler)._value.get()
-
-
-def test_input_gauge_children_exist_before_any_message():
-    for handler in ("observe", "apply_cm_event"):
-        assert isinstance(_gauge(handler), float)
+def _gauge(handler: str, edge: str) -> float | None:
+    import prometheus_client
+    return prometheus_client.REGISTRY.get_sample_value(
+        "cm_input_last_handled_timestamp_seconds",
+        {"handler": handler, "edge": edge},
+    )
 
 
 def test_observe_sets_only_its_own_gauge(install_registry_and_publisher):
-    other_before = _gauge("apply_cm_event")
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
     t0 = time.time()
-    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g1")))
     t1 = time.time()
-    assert t0 <= _gauge("observe") <= t1
-    assert _gauge("apply_cm_event") == other_before
+    assert t0 <= _gauge("observe", "edge-g1") <= t1
+    assert _gauge("apply_cm_event", "edge-g1") is None
 
 
 def test_apply_cm_event_sets_only_its_own_gauge(install_registry_and_publisher):
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
-    asyncio.run(observe(ctx, _silver_event_dict()))
-    other_before = _gauge("observe")
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g2")))
+    other_before = _gauge("observe", "edge-g2")
     t0 = time.time()
     asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
     t1 = time.time()
-    assert t0 <= _gauge("apply_cm_event") <= t1
-    assert _gauge("observe") == other_before
+    assert t0 <= _gauge("apply_cm_event", "edge-g2") <= t1
+    assert _gauge("observe", "edge-g2") == other_before
 
 
 def test_dropped_removal_counts_as_handled(install_registry_and_publisher):
     ctx = StubCtx(key="dis:9:9:0002", now_ns=_now_ns())
     t0 = time.time()
-    asyncio.run(observe(ctx, _removal_event_dict(asset_id="dis:9:9:0002")))
+    asyncio.run(observe(ctx, _removal_event_dict(
+        asset_id="dis:9:9:0002", edge_id="edge-g3")))
     t1 = time.time()
-    assert t0 <= _gauge("observe") <= t1
+    assert t0 <= _gauge("observe", "edge-g3") <= t1
 
 
 def test_dropped_cm_event_counts_as_handled(install_registry_and_publisher):
@@ -329,7 +335,7 @@ def test_dropped_cm_event_counts_as_handled(install_registry_and_publisher):
     t0 = time.time()
     asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
     t1 = time.time()
-    assert t0 <= _gauge("apply_cm_event") <= t1
+    assert t0 <= _gauge("apply_cm_event", "unknown") <= t1
 
 
 def test_raising_observe_leaves_gauge_unchanged(
@@ -339,11 +345,106 @@ def test_raising_observe_leaves_gauge_unchanged(
         raise RuntimeError("persist failed")
 
     monkeypatch.setattr(asset_cm, "_persist_and_emit_transitions", boom)
-    before = _gauge("observe")
+    assert _gauge("observe", "edge-g4") is None
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
     with pytest.raises(RuntimeError):
-        asyncio.run(observe(ctx, _silver_event_dict()))
-    assert _gauge("observe") == before
+        asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g4")))
+    assert _gauge("observe", "edge-g4") is None
+
+
+def test_one_edge_advancing_does_not_move_the_other(install_registry_and_publisher):
+    ctx_a = StubCtx(key="dis:1:1:5001", now_ns=_now_ns())
+    ctx_b = StubCtx(key="dis:1:1:5002", now_ns=_now_ns())
+    asyncio.run(observe(ctx_a, _silver_event_dict(
+        asset_id="dis:1:1:5001", edge_id="edge-g5a")))
+    asyncio.run(observe(ctx_b, _silver_event_dict(
+        asset_id="dis:1:1:5002", edge_id="edge-g5b")))
+    a_first = _gauge("observe", "edge-g5a")
+    b_first = _gauge("observe", "edge-g5b")
+    t0 = time.time()
+    asyncio.run(observe(ctx_a, _silver_event_dict(
+        asset_id="dis:1:1:5001", edge_id="edge-g5a")))
+    assert _gauge("observe", "edge-g5a") >= a_first
+    assert _gauge("observe", "edge-g5a") >= t0
+    assert _gauge("observe", "edge-g5b") == b_first
+
+
+def test_gauge_is_exported_with_the_edge_label(install_registry_and_publisher):
+    import prometheus_client
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g6")))
+    text = prometheus_client.generate_latest().decode()
+    prefix = 'cm_input_last_handled_timestamp_seconds{edge="edge-g6",handler="observe"} '
+    assert any(line.startswith(prefix) for line in text.splitlines())
+
+
+def test_no_series_before_a_message_from_the_edge():
+    assert _gauge("observe", "edge-g7-never") is None
+    assert _gauge("apply_cm_event", "edge-g7-never") is None
+
+
+def test_message_without_an_edge_uses_unknown(install_registry_and_publisher):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    assert _gauge("observe", "unknown") >= t0
+
+
+@pytest.mark.parametrize("bad", ["a b", "x" * 70])
+def test_malformed_edge_uses_unknown(install_registry_and_publisher, bad):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id=bad)))
+    assert _gauge("observe", "unknown") >= t0
+    assert _gauge("observe", bad) is None
+
+
+def test_edge_label_cap_gives_other(install_registry_and_publisher, monkeypatch):
+    import metrics
+    monkeypatch.setattr(metrics, "_seen_input_edges", set())
+    monkeypatch.setattr(metrics, "INPUT_EDGE_LABEL_CAP", 1)
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g9a")))
+    assert _gauge("observe", "edge-g9a") is not None
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g9b")))
+    assert _gauge("observe", "edge-g9b") is None
+    assert _gauge("observe", "other") is not None
+
+
+def test_apply_cm_event_uses_the_stored_records_edge(install_registry_and_publisher):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g10")))
+    assert _gauge("apply_cm_event", "edge-g10") is None
+    t0 = time.time()
+    asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
+    assert _gauge("apply_cm_event", "edge-g10") >= t0
+
+
+def test_raising_apply_cm_event_leaves_gauge_unchanged(
+    install_registry_and_publisher, monkeypatch,
+):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g11")))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("persist failed")
+
+    monkeypatch.setattr(asset_cm, "_persist_and_emit_transitions", boom)
+    unknown_before = _gauge("apply_cm_event", "unknown")
+    with pytest.raises(RuntimeError):
+        asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
+    assert _gauge("apply_cm_event", "edge-g11") is None
+    assert _gauge("apply_cm_event", "unknown") == unknown_before
+
+
+def test_withheld_fault_counts_as_handled(install_registry_and_publisher):
+    published = install_registry_and_publisher
+    ctx = StubCtx(key="dis:9:9:0004", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(apply_cm_event(ctx, _episode_cm_event(
+        event_id="evt-g12", recorded_by="tech-1", source="operator_report")))
+    assert [p for p in published if p[0] == asset_cm.fe.WITHHELD_TOPIC]
+    assert _gauge("apply_cm_event", "unknown") >= t0
 
 
 def test_observe_removal_for_existing_asset_follows_existing_path(
