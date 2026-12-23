@@ -277,7 +277,10 @@ async def _apply_cm_event_body(ctx: restate.ObjectContext, event: bytes) -> str:
     for closed in record.closed_episodes[closed_before:]:
         await _emit_failure_episode(ctx, record, closed)
     await _schedule_next_recheck(ctx, record, now_ns)
-    return record.edge_id
+    # A CmEvent carries no edge. The record's stored edge names the source of
+    # the asset's last telemetry, not of this message, so the gauge is
+    # labelled "unknown" rather than credit that edge with this message.
+    return ""
 
 
 @asset_cm.handler("recheck_compliance")

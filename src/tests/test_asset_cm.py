@@ -301,6 +301,13 @@ def _gauge(handler: str, edge: str) -> float | None:
     )
 
 
+def _folded(reason: str) -> float:
+    import prometheus_client
+    return prometheus_client.REGISTRY.get_sample_value(
+        "cm_input_edge_label_folded_total", {"reason": reason},
+    ) or 0.0
+
+
 def test_observe_sets_only_its_own_gauge(install_registry_and_publisher):
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
     t0 = time.time()
@@ -317,7 +324,7 @@ def test_apply_cm_event_sets_only_its_own_gauge(install_registry_and_publisher):
     t0 = time.time()
     asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
     t1 = time.time()
-    assert t0 <= _gauge("apply_cm_event", "edge-g2") <= t1
+    assert t0 <= _gauge("apply_cm_event", "unknown") <= t1
     assert _gauge("observe", "edge-g2") == other_before
 
 
@@ -385,18 +392,23 @@ def test_no_series_before_a_message_from_the_edge():
 
 def test_message_without_an_edge_uses_unknown(install_registry_and_publisher):
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    bad_before = _folded("bad_shape")
     t0 = time.time()
     asyncio.run(observe(ctx, _silver_event_dict()))
     assert _gauge("observe", "unknown") >= t0
+    # A missing edge hides no edge, so it is not counted as a fold.
+    assert _folded("bad_shape") == bad_before
 
 
 @pytest.mark.parametrize("bad", ["a b", "x" * 70])
 def test_malformed_edge_uses_unknown(install_registry_and_publisher, bad):
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    bad_before = _folded("bad_shape")
     t0 = time.time()
     asyncio.run(observe(ctx, _silver_event_dict(edge_id=bad)))
     assert _gauge("observe", "unknown") >= t0
     assert _gauge("observe", bad) is None
+    assert _folded("bad_shape") == bad_before + 1
 
 
 def test_edge_label_cap_gives_other(install_registry_and_publisher, monkeypatch):
@@ -404,20 +416,53 @@ def test_edge_label_cap_gives_other(install_registry_and_publisher, monkeypatch)
     monkeypatch.setattr(metrics, "_seen_input_edges", set())
     monkeypatch.setattr(metrics, "INPUT_EDGE_LABEL_CAP", 1)
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    over_before = _folded("over_cap")
     asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g9a")))
     assert _gauge("observe", "edge-g9a") is not None
+    assert _folded("over_cap") == over_before
     asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g9b")))
     assert _gauge("observe", "edge-g9b") is None
     assert _gauge("observe", "other") is not None
+    assert _folded("over_cap") == over_before + 1
+    # An edge kept before the cap filled keeps its own series.
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g9a")))
+    assert _folded("over_cap") == over_before + 1
 
 
-def test_apply_cm_event_uses_the_stored_records_edge(install_registry_and_publisher):
+def test_fold_reasons_are_exported_before_any_fold():
+    import prometheus_client
+    for reason in ("bad_shape", "over_cap"):
+        assert prometheus_client.REGISTRY.get_sample_value(
+            "cm_input_edge_label_folded_total", {"reason": reason},
+        ) is not None
+
+
+def test_apply_cm_event_does_not_credit_the_stored_edge(
+    install_registry_and_publisher,
+):
+    # A CmEvent carries no edge; the stored edge names the asset's last
+    # telemetry source, not the source of this message.
     ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
     asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g10")))
-    assert _gauge("apply_cm_event", "edge-g10") is None
     t0 = time.time()
     asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
-    assert _gauge("apply_cm_event", "edge-g10") >= t0
+    assert _gauge("apply_cm_event", "edge-g10") is None
+    assert _gauge("apply_cm_event", "unknown") >= t0
+
+
+def test_observe_with_no_record_sets_gauge_and_persists_nothing(
+    install_registry_and_publisher, monkeypatch,
+):
+    async def no_record(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(asset_cm, "_load_or_init", no_record)
+    ctx = StubCtx(key="dis:1:1:4774", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(observe(ctx, _silver_event_dict(edge_id="edge-g13")))
+    assert _gauge("observe", "edge-g13") >= t0
+    assert ctx._state == {}
+    assert ctx.scheduled == []
 
 
 def test_raising_apply_cm_event_leaves_gauge_unchanged(
