@@ -174,3 +174,26 @@ def test_nested_values_are_dataclass_instances_not_dicts():
     r = filled(AsMaintainedRecord)
     back = asset_cm._dict_to_record(asset_cm._record_to_dict(r))
     _walk(r, back, "record")
+
+
+def test_filler_fails_by_name_on_a_type_it_does_not_know():
+    odd = dataclasses.make_dataclass("Odd", [("blob", bytes)])
+    with pytest.raises(pytest.fail.Exception, match="blob"):
+        filled(odd)
+
+
+def test_detector_catches_a_builder_that_misses_a_field():
+    """A field added to the record and not to `_dict_to_record` is lost on
+    the way back, and the per-field check sees it."""
+    sentinel = object()
+    Extended = dataclasses.make_dataclass(
+        "ExtendedRecord", [("added_field", str, dataclasses.field(default=""))],
+        bases=(AsMaintainedRecord,))
+    base = filled(AsMaintainedRecord)
+    r = Extended(**{f.name: getattr(base, f.name)
+                    for f in dataclasses.fields(AsMaintainedRecord)},
+                 added_field="added-value")
+    back = asset_cm._dict_to_record(asset_cm._record_to_dict(r))
+    assert getattr(back, "added_field", sentinel) != "added-value"
+    assert not (getattr(back, "added_field", sentinel)
+                == getattr(r, "added_field"))
