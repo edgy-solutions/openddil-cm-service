@@ -358,3 +358,179 @@ def test_withheld_closes_query_is_read_only_and_filtered(monkeypatch):
     assert seen["kw"]["server_settings"] == {"default_transaction_read_only": "on"}
     assert seen["kw"]["timeout"] == 5 and seen["closed"]
     assert seen["args"] == (ASSET, sorted(fe.RELEASABLE_REASONS))
+
+
+# -- the one-time catch-up of closes withheld before the deploy -------------
+
+KEY = "withheld_catch_up_done"
+
+
+def _pre_deploy(published, store, n=1):
+    """An exportable asset whose n withheld closes are in the table and whose
+    catch-up key is absent. The key is deleted from the stub's state to stand
+    for state written before the deploy; the table read count is reset."""
+    old = _unlabelled_with_closes(n=n)
+    rows = _withheld_bodies(published)
+    assert len(rows) == n
+    published.clear()
+    ctx = StubCtx(key=ASSET, now_ns=old._now_ns + MIN)
+    store["rows"] = []
+    _observe(ctx, nation=True, tier=True)       # becomes exportable, empty table
+    assert ctx._state[KEY] is True
+    del ctx._state[KEY]                          # state as before the deploy
+    store["rows"] = rows
+    store["calls"].clear()
+    published.clear()
+    ctx.runs.clear()
+    return ctx, rows
+
+
+def test_a_close_withheld_before_the_deploy_is_released_once_for_an_already_exportable_asset(
+        published, store):
+    ctx, rows = _pre_deploy(published, store)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="next")
+    got = _topic(published, fe.TOPIC)
+    assert len(got) == 1
+    rec = json.loads(got[0][2])
+    assert rec["cleared_at_ns"] == rows[0]["episode"]["cleared_at_ns"] < ctx._now_ns
+    assert rec["detected_at_ns"] == rows[0]["episode"]["detected_at_ns"]
+    assert len(store["calls"]) == 1
+    assert ctx._state[KEY] is True
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="after")
+    assert len(_topic(published, fe.TOPIC)) == 1
+    assert len(store["calls"]) == 1
+
+
+def test_a_scheduled_recheck_also_runs_the_catch_up(published, store):
+    ctx, rows = _pre_deploy(published, store)
+    ctx._now_ns += MIN
+    asyncio.run(asset_cm.recheck_compliance(ctx, {}))
+    got = _topic(published, fe.TOPIC)
+    assert len(got) == 1
+    assert json.loads(got[0][2])["detected_at_ns"] == rows[0]["episode"]["detected_at_ns"]
+    assert len(store["calls"]) == 1 and ctx._state[KEY] is True
+    ctx._now_ns += MIN
+    asyncio.run(asset_cm.recheck_compliance(ctx, {}))
+    assert len(_topic(published, fe.TOPIC)) == 1
+    assert len(store["calls"]) == 1
+
+
+def test_the_catch_up_does_not_republish_a_live_close_absent_from_the_table(
+        published, store):
+    ctx = StubCtx(key=ASSET, now_ns=_now_ns())
+    store["rows"] = []
+    _observe(ctx, nation=True, tier=True)
+    _open_close(ctx)
+    assert len(_topic(published, fe.TOPIC)) == 1
+    assert len(ctx._state["am_state"]["closed_episodes"]) == 1
+    del ctx._state[KEY]                          # state as before the deploy
+    published.clear()
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="next")
+    assert _topic(published, fe.TOPIC) == []
+    assert ctx._state[KEY] is True
+
+
+def test_a_close_in_live_state_and_the_table_is_caught_up_once_from_live_state(
+        published, store):
+    ctx = _unlabelled_with_closes()
+    rows = _withheld_bodies(published)
+    live = ctx._state["am_state"]["closed_episodes"][0]
+    store["rows"] = []
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True)        # transition release, empty table
+    del ctx._state[KEY]                          # state as before the deploy
+    published.clear()
+    rows[0]["episode"]["cleared_at_ns"] = live["cleared_at_ns"] + 12345
+    store["rows"] = rows
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="next")
+    got = _topic(published, fe.TOPIC)
+    assert len(got) == 1
+    assert json.loads(got[0][2])["cleared_at_ns"] == live["cleared_at_ns"]
+
+
+def test_two_table_rows_with_one_identity_pair_are_caught_up_once(published, store):
+    ctx, rows = _pre_deploy(published, store)
+    store["rows"] = rows + copy.deepcopy(rows)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="next")
+    assert len(_topic(published, fe.TOPIC)) == 1
+
+
+def test_the_catch_up_without_a_store_reads_and_publishes_nothing_and_runs_once(
+        published, store, monkeypatch, caplog):
+    ctx, _ = _pre_deploy(published, store)
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: False)
+    skipped = _released("catch_up_skipped", "no_store")
+    with caplog.at_level("INFO"):
+        for i in range(2):
+            ctx._now_ns += MIN
+            _observe(ctx, nation=True, tier=True, event_id=f"n{i}")
+    assert store["calls"] == []
+    assert _topic(published, fe.TOPIC) == []
+    assert len([r for r in caplog.records
+                if "failure_episode_catch_up" in r.getMessage()
+                and "skipped=no_store" in r.getMessage()]) == 1
+    assert _released("catch_up_skipped", "no_store") == skipped + 1
+    assert ctx._state[KEY] is True
+
+
+def test_a_catch_up_store_error_propagates_and_leaves_the_key_unset(published, store):
+    ctx, _ = _pre_deploy(published, store)
+    store["error"] = RuntimeError("store down")
+    ctx._now_ns += MIN
+    with pytest.raises(RuntimeError, match="store down"):
+        _observe(ctx, nation=True, tier=True, event_id="next")
+    assert _topic(published, fe.TOPIC) == []
+    assert KEY not in ctx._state
+
+
+def test_the_transition_release_sets_the_key_so_no_catch_up_follows(published, store):
+    ctx = _wiped(published, store)
+    _observe(ctx, nation=True, tier=True)
+    assert len(_topic(published, fe.TOPIC)) == 1
+    assert ctx._state[KEY] is True
+    assert len(store["calls"]) == 1
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="later")
+    asyncio.run(asset_cm.recheck_compliance(ctx, {}))
+    assert len(store["calls"]) == 1
+    assert len(_topic(published, fe.TOPIC)) == 1
+
+
+def test_a_catch_up_row_the_builder_still_refuses_publishes_nothing(published, store):
+    ctx, rows = _pre_deploy(published, store)
+    store["rows"][0]["episode"]["discrepancy_id"] = ""
+    kept = _released("kept", "no_discrepancy_id")
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="next")
+    assert _topic(published, fe.TOPIC) == []
+    assert _topic(published, fe.WITHHELD_TOPIC) == []
+    assert _released("kept", "no_discrepancy_id") == kept + 1
+
+
+def test_replay_of_a_catch_up_publishes_nothing_twice(published, store):
+    ctx, _ = _pre_deploy(published, store)
+    before = copy.deepcopy(ctx._state)
+    first = JournalCtx(ASSET, ctx._now_ns + MIN)
+    first._state = copy.deepcopy(before)
+    asyncio.run(observe(first, _event(nation=True, tier=True, event_id="next")))
+    assert len(_topic(published, fe.TOPIC)) == 1
+    retry = JournalCtx(ASSET, ctx._now_ns + MIN, journal=first.journal)
+    retry._state = copy.deepcopy(before)
+    asyncio.run(observe(retry, _event(nation=True, tier=True, event_id="next")))
+    assert len(_topic(published, fe.TOPIC)) == 1
+
+
+def test_a_not_exportable_asset_runs_no_catch_up(published, store):
+    ctx = _unlabelled_with_closes()
+    store["rows"] = _withheld_bodies(published)
+    store["calls"].clear()
+    ctx._now_ns += MIN
+    _observe(ctx, event_id="next")
+    asyncio.run(asset_cm.recheck_compliance(ctx, {}))
+    assert store["calls"] == []
+    assert KEY not in ctx._state

@@ -99,6 +99,8 @@ RECHECK_MIN_DELAY_S = int(os.getenv("CM_RECHECK_MIN_DELAY_S", "30"))
 # Restate state keys (constants to avoid stringly-typed typos).
 _KEY_AM_STATE = "am_state"
 _KEY_NEXT_RECHECK = "next_recheck_ns"
+# True once this asset's withheld-close release or catch-up has run.
+_KEY_WITHHELD_CATCH_UP = "withheld_catch_up_done"
 
 # Module-level baseline registry — initialized by main.py on app startup and
 # referenced from handlers. Tests inject their own via set_baseline_registry().
@@ -222,6 +224,8 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     await _persist_and_emit_transitions(ctx, record, now_ns)
     if not exportable_before and _exportable(record):
         await _release_withheld_closes(ctx, record)
+    elif exportable_before:
+        await _catch_up_withheld_closes(ctx, record)
     await _schedule_next_recheck(ctx, record, now_ns)
 
 
@@ -293,6 +297,7 @@ async def recheck_compliance(ctx: restate.ObjectContext, _: dict | None = None) 
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
+    await _catch_up_withheld_closes(ctx, record)
     await _schedule_next_recheck(ctx, record, now_ns)
 
 
@@ -1148,6 +1153,73 @@ async def _release_withheld_closes(
             "from_store=%d",
             record.asset_id, released, len(seen) - released, stored_released,
         )
+    ctx.set(_KEY_WITHHELD_CATCH_UP, True)
+    return released
+
+
+async def _catch_up_withheld_closes(
+    ctx: restate.ObjectContext,
+    record: AsMaintainedRecord,
+) -> int:
+    """ADR-0050 amendment 2026-12-09: the one-time catch-up of closes
+    withheld before this code was deployed. An asset that was already
+    exportable then never makes the not-exportable to exportable transition
+    that _release_withheld_closes waits for, so its withheld closes would
+    stay withheld. Runs once per asset (the _KEY_WITHHELD_CATCH_UP key),
+    on its next observe or scheduled recheck.
+
+    Reads only the store's withheld table. A close in live state that is
+    absent from the table is not emitted: the asset was exportable, so it was
+    published when it closed or refused for its own reason. A close in both
+    is emitted from live state. Each identity pair is emitted at most once.
+
+    Returns the number released.
+    """
+    if await ctx.get(_KEY_WITHHELD_CATCH_UP, type_hint=bool):
+        return 0
+    if not _exportable(record):
+        return 0
+    if not store_configured():
+        logger.info(
+            "failure_episode_catch_up asset_id=%s skipped=no_store",
+            record.asset_id)
+        cm_failure_episode_release_total.labels(
+            outcome="catch_up_skipped", reason="no_store").inc()
+        ctx.set(_KEY_WITHHELD_CATCH_UP, True)
+        return 0
+    dsn = _store_dsn
+    reasons = sorted(fe.RELEASABLE_REASONS)
+
+    async def _read_withheld() -> list[dict]:
+        return await read_withheld_closes(dsn, record.asset_id, reasons)
+
+    bodies = await ctx.run("catch-up-withheld-closes", _read_withheld)
+    live = {
+        (c.discrepancy_id, int(c.detected_at_ns or 0)): c
+        for c in record.closed_episodes
+    }
+    seen: set[tuple[str, int]] = set()
+    released = 0
+    for body in bodies or []:
+        ep = body.get("episode") if isinstance(body, dict) else None
+        if not isinstance(ep, dict):
+            continue
+        ident = (ep.get("discrepancy_id") or "",
+                 int(ep.get("detected_at_ns") or 0))
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if await _emit_failure_episode(
+                ctx, record, live.get(ident, ep), release=True):
+            released += 1
+            cm_failure_episode_release_total.labels(
+                outcome="released", reason="catch_up").inc()
+    if seen:
+        logger.info(
+            "failure_episode_catch_up asset_id=%s released=%d kept=%d",
+            record.asset_id, released, len(seen) - released,
+        )
+    ctx.set(_KEY_WITHHELD_CATCH_UP, True)
     return released
 
 

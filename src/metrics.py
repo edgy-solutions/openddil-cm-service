@@ -34,6 +34,8 @@ cm_failure_episode_release_total = Counter(
     "cm_failure_episode_release_total",
     "Closed episodes read when an asset first had both labels and a tier: "
     "outcome released (emitted to failure-episodes) or kept (still refused, "
-    "left withheld; reason is the builder's)",
+    "left withheld; reason is the builder's). Outcomes released and "
+    "catch_up_skipped with reason catch_up / no_store count the one-time "
+    "catch-up of closes withheld before the deploy",
     ["outcome", "reason"],
 )
