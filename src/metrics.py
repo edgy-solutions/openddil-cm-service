@@ -40,7 +40,9 @@ cm_failure_episode_release_total = Counter(
     "withheld) has the builder's reason, on either path. Outcome "
     "release_skipped (the transition) has reason no_store (table not read; "
     "the catch-up stays owed), body_not_object, episode_not_object, "
-    "in_live_state (pair already read from live state) or duplicate_pair. "
+    "in_live_state (pair already read from live state) or duplicate_pair "
+    "(a second close in live state, or a second table row, with a pair "
+    "already read). "
     "Outcome catch_up_skipped has reason no_store (every run while no store "
     "is configured; the catch-up is not marked done), body_not_object, "
     "episode_not_object or duplicate_pair",

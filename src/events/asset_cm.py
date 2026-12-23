@@ -1115,10 +1115,11 @@ async def _release_withheld_closes(
     (discrepancy_id, detected_at_ns), with its own close time. Not repeated:
     the gate cannot close again, and the publishes are journaled.
 
-    Each store body read but not emitted is counted under release_skipped
-    with its own reason: body_not_object, episode_not_object, in_live_state
-    (its pair was already read from live state) or duplicate_pair (a second
-    row with one pair). With no store configured the table is not read,
+    A second close in live state with a pair already read is counted under
+    release_skipped with reason duplicate_pair. Each store body read but not
+    emitted is counted under release_skipped with its own reason:
+    body_not_object, episode_not_object, in_live_state (its pair was already
+    read from live state) or duplicate_pair (a second row with one pair). With no store configured the table is not read,
     release_skipped is counted with reason no_store, and the catch-up key is
     not set: the catch-up reads the table on the asset's first run once a
     store is configured.
@@ -1127,9 +1128,17 @@ async def _release_withheld_closes(
     """
     seen: set[tuple[str, int]] = set()
     released = 0
+    skipped: dict[str, int] = {}
+
+    def _skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+        cm_failure_episode_release_total.labels(
+            outcome="release_skipped", reason=reason).inc()
+
     for closed in record.closed_episodes:
         ident = (closed.discrepancy_id, int(closed.detected_at_ns or 0))
         if ident in seen:
+            _skip("duplicate_pair")
             continue
         seen.add(ident)
         if await _emit_failure_episode(ctx, record, closed, release=True):
@@ -1138,12 +1147,6 @@ async def _release_withheld_closes(
                 outcome="released", reason="").inc()
     live_pairs = set(seen)
     stored_released = 0
-    skipped: dict[str, int] = {}
-
-    def _skip(reason: str) -> None:
-        skipped[reason] = skipped.get(reason, 0) + 1
-        cm_failure_episode_release_total.labels(
-            outcome="release_skipped", reason=reason).inc()
 
     has_store = store_configured()
     if has_store:

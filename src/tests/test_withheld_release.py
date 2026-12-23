@@ -162,9 +162,11 @@ def test_a_duplicate_identity_pair_in_state_is_released_once(published):
     ctx = _unlabelled_with_closes()
     eps = ctx._state["am_state"]["closed_episodes"]
     eps.append(copy.deepcopy(eps[0]))
+    dup = _released("release_skipped", "duplicate_pair")
     ctx._now_ns += MIN
     _observe(ctx, nation=True, tier=True)
     assert len(_topic(published, fe.TOPIC)) == 1
+    assert _released("release_skipped", "duplicate_pair") == dup + 1
 
 
 def test_a_close_refused_for_its_own_reason_is_kept_and_publishes_nothing(published):
@@ -327,6 +329,33 @@ def test_an_asset_that_crosses_the_gate_with_no_store_is_read_once_a_store_exist
     got = _topic(published, fe.TOPIC)
     assert len(got) == 1
     assert json.loads(got[0][2])["detected_at_ns"] == rows[0]["episode"]["detected_at_ns"]
+    assert len(store["calls"]) == 1
+    assert ctx._state["withheld_catch_up_done"] is True
+
+
+def test_a_close_released_with_no_store_is_published_again_once_a_store_exists(
+        published, store, monkeypatch):
+    # Pins today's behaviour. With no store the transition releases the live
+    # close and leaves the catch-up owed. Once a store is configured the
+    # catch-up reads the table; until the projector has written the first
+    # record, the close's row is still there, so the close is published a
+    # second time, with the same key and the same bytes.
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: False)
+    ctx = _unlabelled_with_closes()
+    store["rows"] = _withheld_bodies(published)
+    published.clear()
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True)
+    first = _topic(published, fe.TOPIC)
+    assert len(first) == 1
+    assert store["calls"] == []
+    assert "withheld_catch_up_done" not in ctx._state
+    monkeypatch.setattr(asset_cm, "store_configured", lambda: True)
+    ctx._now_ns += MIN
+    _observe(ctx, nation=True, tier=True, event_id="store-added")
+    got = _topic(published, fe.TOPIC)
+    assert len(got) == 2
+    assert got[1] == got[0]
     assert len(store["calls"]) == 1
     assert ctx._state["withheld_catch_up_done"] is True
 
