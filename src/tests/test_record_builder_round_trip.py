@@ -124,12 +124,17 @@ def test_filler_sets_every_field_to_a_non_default(cls):
                 f"{cls.__name__}.{f.name} still has its default")
 
 
-@pytest.mark.parametrize("name", _FIELD_NAMES)
-def test_field_survives_round_trip(name):
-    r = filled(AsMaintainedRecord)
-    back = asset_cm._dict_to_record(asset_cm._record_to_dict(r))
+def check_field_survives(build, r, name: str) -> None:
+    """The per-field check: field `name` of record `r` comes back equal
+    through `build(_record_to_dict(r))`."""
+    back = build(asset_cm._record_to_dict(r))
     assert getattr(back, name) == getattr(r, name), (
         f"AsMaintainedRecord.{name} did not survive _dict_to_record")
+
+
+@pytest.mark.parametrize("name", _FIELD_NAMES)
+def test_field_survives_round_trip(name):
+    check_field_survives(asset_cm._dict_to_record, filled(AsMaintainedRecord), name)
 
 
 def test_numbers_differ_from_field_to_field():
@@ -182,21 +187,22 @@ def test_filler_fails_by_name_on_a_type_it_does_not_know():
         filled(odd)
 
 
-def test_detector_catches_a_builder_that_misses_a_field():
-    """A field added to the record and not to `_dict_to_record` is lost on
-    the way back, and the per-field check sees it."""
-    sentinel = object()
-    Extended = dataclasses.make_dataclass(
-        "ExtendedRecord", [("added_field", str, dataclasses.field(default=""))],
-        bases=(AsMaintainedRecord,))
-    base = filled(AsMaintainedRecord)
-    r = Extended(**{f.name: getattr(base, f.name)
-                    for f in dataclasses.fields(AsMaintainedRecord)},
-                 added_field="added-value")
-    back = asset_cm._dict_to_record(asset_cm._record_to_dict(r))
-    assert getattr(back, "added_field", sentinel) != "added-value"
-    assert not (getattr(back, "added_field", sentinel)
-                == getattr(r, "added_field"))
+@pytest.mark.parametrize("name", _FIELD_NAMES)
+def test_detector_catches_a_builder_that_misses_a_field(name):
+    """A builder that leaves out one field (here: the real builder, with
+    that field put back to its default or to an empty value afterwards) is
+    caught by the per-field check, for every field. Remove the check's
+    assertion and this test fails."""
+    f = next(f for f in dataclasses.fields(AsMaintainedRecord) if f.name == name)
+    default = _default_of(f)
+    if default is dataclasses.MISSING:
+        default = type(getattr(filled(AsMaintainedRecord), name))()
+
+    def missing_one(d):
+        return dataclasses.replace(asset_cm._dict_to_record(d), **{name: default})
+
+    with pytest.raises(AssertionError, match=f"AsMaintainedRecord.{name} did not survive"):
+        check_field_survives(missing_one, filled(AsMaintainedRecord), name)
 
 
 def _optional_fields() -> list[str]:
