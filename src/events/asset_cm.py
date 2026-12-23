@@ -270,6 +270,10 @@ async def recheck_compliance(ctx: restate.ObjectContext, _: dict | None = None) 
     asset_id = ctx.key()
     now_ns = await _now_ns(ctx)
 
+    # This recheck has fired, so it no longer counts as pending: clear the
+    # debounce marker or it would suppress every later schedule.
+    ctx.clear(_KEY_NEXT_RECHECK)
+
     stored = await ctx.get(_KEY_AM_STATE, type_hint=dict)
     if stored is None:
         return  # asset was never registered or was decommissioned
@@ -1134,9 +1138,11 @@ async def _schedule_next_recheck(
     # Floor the delay
     delay_s = max(RECHECK_MIN_DELAY_S, (target_ns - now_ns) // 1_000_000_000)
 
-    # Debounce: if we already have a recheck scheduled at <= target, skip
+    # Debounce: if a recheck is still pending (stored time in the future)
+    # at or before the target, skip. A stored time at or before now has
+    # already fired and counts as no recheck pending.
     existing = await ctx.get(_KEY_NEXT_RECHECK, type_hint=int)
-    if existing and existing <= target_ns:
+    if existing and now_ns < existing <= target_ns:
         return
 
     ctx.set(_KEY_NEXT_RECHECK, target_ns)
