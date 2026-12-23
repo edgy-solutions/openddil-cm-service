@@ -56,12 +56,27 @@ jobs:
           push: true
           tags: ${{ steps.tags.outputs.tags }}
 
+      # Whether this run pushed an image, worked out once for the SBOM steps
+      # below: a digest came back, and the run is not a pull request from a
+      # fork (which cannot push).
+      - name: Record whether this run pushed an image
+        id: pushed
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ -n "$DIGEST" ] && [ "$FORK_PR" != "true" ]; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # Scan only an image this run pushed: the scan reads it from the
       # registry by digest. A pull request from a fork does not push, so it
-      # skips the scan; the condition repeats the build step's push rule.
+      # skips the scan (see the step above).
       # A failed scan fails the job, after the push.
       - name: Generate SBOM (cm-service)
-        if: ${{ steps.build.outputs.digest != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: steps.pushed.outputs.pushed == 'true'
         uses: anchore/sbom-action@v0.24.4
         with:
           image: ghcr.io/${{ github.repository_owner }}/openddil/cm-service@${{ steps.build.outputs.digest }}
@@ -70,8 +85,17 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
+      - name: Check SBOM (cm-service) is valid CycloneDX
+        if: steps.pushed.outputs.pushed == 'true'
+        run: |
+          f=sbom-cm-service.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
       - name: Upload SBOM (cm-service)
-        if: ${{ steps.build.outputs.digest != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: steps.pushed.outputs.pushed == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: sbom-cm-service.cdx.json
