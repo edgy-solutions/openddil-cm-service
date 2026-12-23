@@ -16,6 +16,7 @@ import dataclasses
 import inspect
 import json
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -277,6 +278,72 @@ def test_observe_removal_for_unknown_asset_is_dropped(install_registry_and_publi
     assert "am_state" not in ctx._state, "no state may be set for the dropped removal"
     assert published == [], "no emission for the dropped removal"
     assert counter._value.get() == before + 1
+
+
+# ---------------------------------------------------------------------------
+# cm_input_last_handled_timestamp_seconds
+# ---------------------------------------------------------------------------
+
+def _gauge(handler: str) -> float:
+    import metrics
+    return metrics.cm_input_last_handled_timestamp_seconds.labels(
+        handler=handler)._value.get()
+
+
+def test_input_gauge_children_exist_before_any_message():
+    for handler in ("observe", "apply_cm_event"):
+        assert isinstance(_gauge(handler), float)
+
+
+def test_observe_sets_only_its_own_gauge(install_registry_and_publisher):
+    other_before = _gauge("apply_cm_event")
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    t1 = time.time()
+    assert t0 <= _gauge("observe") <= t1
+    assert _gauge("apply_cm_event") == other_before
+
+
+def test_apply_cm_event_sets_only_its_own_gauge(install_registry_and_publisher):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    other_before = _gauge("observe")
+    t0 = time.time()
+    asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
+    t1 = time.time()
+    assert t0 <= _gauge("apply_cm_event") <= t1
+    assert _gauge("observe") == other_before
+
+
+def test_dropped_removal_counts_as_handled(install_registry_and_publisher):
+    ctx = StubCtx(key="dis:9:9:0002", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(observe(ctx, _removal_event_dict(asset_id="dis:9:9:0002")))
+    t1 = time.time()
+    assert t0 <= _gauge("observe") <= t1
+
+
+def test_dropped_cm_event_counts_as_handled(install_registry_and_publisher):
+    ctx = StubCtx(key="dis:9:9:0003", now_ns=_now_ns())
+    t0 = time.time()
+    asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-2024-117"}}))
+    t1 = time.time()
+    assert t0 <= _gauge("apply_cm_event") <= t1
+
+
+def test_raising_observe_leaves_gauge_unchanged(
+    install_registry_and_publisher, monkeypatch,
+):
+    async def boom(*args, **kwargs):
+        raise RuntimeError("persist failed")
+
+    monkeypatch.setattr(asset_cm, "_persist_and_emit_transitions", boom)
+    before = _gauge("observe")
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    with pytest.raises(RuntimeError):
+        asyncio.run(observe(ctx, _silver_event_dict()))
+    assert _gauge("observe") == before
 
 
 def test_observe_removal_for_existing_asset_follows_existing_path(

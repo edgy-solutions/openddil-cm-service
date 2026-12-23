@@ -14,10 +14,14 @@ crash point — so these counters count HANDLER INVOCATIONS, not distinct
 logical events. A retried invocation for the same inbound message can
 increment the same counter twice. Treat these as liveness/volume signals,
 not an exact event tally.
+
+The input-handled gauge is different: it is set only after the handler body
+has returned, so a crashed or retried invocation does not move it before the
+work is done. A retry that then succeeds sets it once more, at its own end.
 """
 from __future__ import annotations
 
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge
 
 cm_removal_unknown_asset_dropped_total = Counter(
     "cm_removal_unknown_asset_dropped_total",
@@ -29,3 +33,13 @@ cm_failure_episode_withheld_total = Counter(
     "Refused failure episodes kept on failure-episodes-withheld",
     ["stage", "reason"],
 )
+
+cm_input_last_handled_timestamp_seconds = Gauge(
+    "cm_input_last_handled_timestamp_seconds",
+    "Wall-clock time (Unix seconds) at which the handler last returned "
+    "normally for a message; 0 means none handled since start",
+    ["handler"],
+)
+# Create both series now so they export at 0 before the first message.
+cm_input_last_handled_timestamp_seconds.labels(handler="observe")
+cm_input_last_handled_timestamp_seconds.labels(handler="apply_cm_event")

@@ -41,6 +41,8 @@ openddil-cm-service/
 | `recheck_compliance()` | Self-scheduled via `ctx.object_send(send_delay=...)` | Re-run analyzer; transition to STALE if telemetry stopped; fire overdue-mod alerts |
 | `decommission(reason)` | Operator-invoked | Set `LIFECYCLE_DECOMMISSIONED`; stop scheduling rechecks |
 
+The gauge `cm_input_last_handled_timestamp_seconds{handler}` holds the Unix time at which `observe` or `apply_cm_event` last returned normally for a message, dropped messages included. It is set after the handler body returns, so a raising invocation does not move it. It exports 0 until the first message is handled.
+
 ## Lifecycle states
 
 ```

@@ -74,6 +74,7 @@ from discrepancy.analyzer import (
     initialize_from_baseline,
     overall_status,
 )
+from metrics import cm_input_last_handled_timestamp_seconds
 from metrics import cm_removal_unknown_asset_dropped_total
 
 logger = logging.getLogger("cm_service.asset_cm")
@@ -159,6 +160,11 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     `[500] Unable to parse an input argument. 'utf-8' codec can't decode...`.
     BytesSerde is a pass-through.
     """
+    await _observe_body(ctx, event)
+    cm_input_last_handled_timestamp_seconds.labels(handler="observe").set_to_current_time()
+
+
+async def _observe_body(ctx: restate.ObjectContext, event: bytes) -> None:
     asset_id = ctx.key()
     now_ns = await _now_ns(ctx)
     event = _decode_silver_event(event)
@@ -231,6 +237,13 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
     SHOULD encode as protobuf). We decode locally to a dict so the downstream
     `_apply_event_to_record` logic stays JSON-shape friendly.
     """
+    await _apply_cm_event_body(ctx, event)
+    cm_input_last_handled_timestamp_seconds.labels(
+        handler="apply_cm_event"
+    ).set_to_current_time()
+
+
+async def _apply_cm_event_body(ctx: restate.ObjectContext, event: bytes) -> None:
     asset_id = ctx.key()
     now_ns = await _now_ns(ctx)
     event = _decode_cm_event(event)
