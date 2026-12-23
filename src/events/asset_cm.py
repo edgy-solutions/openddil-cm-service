@@ -1161,8 +1161,8 @@ async def _catch_up_withheld_closes(
     ctx: restate.ObjectContext,
     record: AsMaintainedRecord,
 ) -> int:
-    """ADR-0050 amendment 2026-12-09: the one-time catch-up of closes
-    withheld before this code was deployed. An asset that was already
+    """ADR-0050 amendment, rule 5 (ruled 2026-12-23): the one-time catch-up
+    of closes withheld before this code was deployed. An asset that was already
     exportable then never makes the not-exportable to exportable transition
     that _release_withheld_closes waits for, so its withheld closes would
     stay withheld. Runs once per asset (the _KEY_WITHHELD_CATCH_UP key),

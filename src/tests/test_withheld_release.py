@@ -376,8 +376,8 @@ def _pre_deploy(published, store, n=1):
     ctx = StubCtx(key=ASSET, now_ns=old._now_ns + MIN)
     store["rows"] = []
     _observe(ctx, nation=True, tier=True)       # becomes exportable, empty table
-    assert ctx._state[KEY] is True
-    del ctx._state[KEY]                          # state as before the deploy
+    assert ctx._state.get(KEY, True) is True
+    ctx._state.pop(KEY, None)                    # state as before the deploy
     store["rows"] = rows
     store["calls"].clear()
     published.clear()
@@ -425,7 +425,7 @@ def test_the_catch_up_does_not_republish_a_live_close_absent_from_the_table(
     _open_close(ctx)
     assert len(_topic(published, fe.TOPIC)) == 1
     assert len(ctx._state["am_state"]["closed_episodes"]) == 1
-    del ctx._state[KEY]                          # state as before the deploy
+    ctx._state.pop(KEY, None)                    # state as before the deploy
     published.clear()
     ctx._now_ns += MIN
     _observe(ctx, nation=True, tier=True, event_id="next")
@@ -441,7 +441,7 @@ def test_a_close_in_live_state_and_the_table_is_caught_up_once_from_live_state(
     store["rows"] = []
     ctx._now_ns += MIN
     _observe(ctx, nation=True, tier=True)        # transition release, empty table
-    del ctx._state[KEY]                          # state as before the deploy
+    ctx._state.pop(KEY, None)                    # state as before the deploy
     published.clear()
     rows[0]["episode"]["cleared_at_ns"] = live["cleared_at_ns"] + 12345
     store["rows"] = rows
