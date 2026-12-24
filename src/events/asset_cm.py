@@ -155,6 +155,13 @@ def _baselines() -> BaselineRegistry:
     return _baseline_registry
 
 
+def held_baseline_variants() -> list[str]:
+    """The platform variants of the baselines held now. Raises when no
+    baseline registry is installed, so a caller cannot take "none held"
+    from "not asked yet"."""
+    return list(_baselines().all_variants())
+
+
 # ---------------------------------------------------------------------------
 # Virtual Object declaration
 # ---------------------------------------------------------------------------

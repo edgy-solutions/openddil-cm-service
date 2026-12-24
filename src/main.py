@@ -49,7 +49,10 @@ from prometheus_client.exposition import MetricsHandler
 sys.path.insert(0, str(Path(__file__).parent))
 
 from baselines.loader import make_registry, parse_dirs_env
-from usage_meters.loader import load as load_usage_meters
+from usage_meters.loader import (
+    check_variants_are_held,
+    load as load_usage_meters,
+)
 from events import asset_cm
 import producer_health
 
@@ -188,9 +191,15 @@ def _install_usage_meters() -> None:
             "count:rounds and count:moves are read for every asset")
         return
     declarations = load_usage_meters(folder)
+    # Every baseline is held by now: _install_baselines() runs first and
+    # reads them all before it returns. A variant in the file that no held
+    # baseline carries stops the start here, before anything is installed.
+    # A later reload of the baselines is not checked against the file.
+    check_variants_are_held(
+        declarations, asset_cm.held_baseline_variants())
     asset_cm.set_usage_meters(declarations)
-    logger.info("Usage meters installed (%d variant(s))",
-                len(declarations.variants()))
+    logger.info("Usage meters installed (%d variant(s), each with a held "
+                "baseline)", len(declarations.variants()))
 
 
 async def _run_server(producer: Producer) -> None:

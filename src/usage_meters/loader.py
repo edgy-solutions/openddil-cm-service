@@ -56,6 +56,11 @@ class UsageMeters:
     def variants(self) -> tuple[str, ...]:
         return tuple(sorted(self._by_variant))
 
+    def in_file_order(self) -> tuple[str, ...]:
+        """The variants in the order the file lists them, so that a message
+        can say which entry it means without carrying the entry's name."""
+        return tuple(self._by_variant)
+
 
 class _UniqueKeyLoader(yaml.SafeLoader):
     """A safe loader that refuses a repeated key in any mapping."""
@@ -179,3 +184,30 @@ def load(folder) -> UsageMeters:
             seen.add(kind)
         out[name] = tuple(meters)
     return UsageMeters(out)
+
+
+def check_variants_are_held(declarations: UsageMeters, held) -> None:
+    """Refuse declarations that list a variant no held baseline carries.
+
+    `held` is the platform variants of the baselines the service holds.
+    The names are compared exactly. An entry for a variant with no held
+    baseline is most likely a misspelt name, and the variant it was meant
+    for would then be read as not listed for as long as the service runs,
+    so the whole file is refused instead.
+
+    The other direction is not an error: a held baseline with no entry is
+    a variant the file does not list.
+
+    The message gives each entry's place in the file, as the other
+    messages here do, and never its name.
+    """
+    known = set(held)
+    places = [
+        f"variants entry {n}"
+        for n, variant in enumerate(declarations.in_file_order(), start=1)
+        if variant not in known
+    ]
+    if places:
+        raise UsageMetersLoadError(
+            f"{FILE_NAME}: no held baseline has the platform variant of: "
+            f"{', '.join(places)} ({len(known)} baseline variant(s) held)")

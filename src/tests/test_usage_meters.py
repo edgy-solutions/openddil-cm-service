@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from events import asset_cm
 from usage_meters.loader import (
-    FILE_NAME, KINDS, UsageMeters, UsageMetersLoadError, load)
+    FILE_NAME, KINDS, UsageMeters, UsageMetersLoadError,
+    check_variants_are_held, load)
 
 MARK = "ZZ-BAD-VALUE-ZZ"
 
@@ -233,12 +234,28 @@ def test_contract_copy_installed_changes_no_baseline_s_meters(restore_state):
 
 # -- installation at start ---------------------------------------------------
 
+class _Held:
+    """Stands for the baseline registry: only the held variants are asked
+    for at start."""
+
+    def __init__(self, *variants):
+        self._variants = list(variants)
+
+    def all_variants(self):
+        return sorted(self._variants)
+
+
+GOOD_HELD = ("M1A2-SEPv3", "MRAD_Sensor")
+
+
 @pytest.fixture
 def restore_state(monkeypatch):
     monkeypatch.delenv("CM_USAGE_METERS_DIR", raising=False)
     asset_cm.set_usage_meters(None)
+    asset_cm.set_baseline_registry(None)
     yield
     asset_cm.set_usage_meters(None)
+    asset_cm.set_baseline_registry(None)
 
 
 def _main():
@@ -256,6 +273,7 @@ def test_install_unset_and_empty_install_nothing(restore_state, monkeypatch):
 
 def test_install_good_folder(restore_state, monkeypatch, tmp_path):
     _write(tmp_path, GOOD)
+    asset_cm.set_baseline_registry(_Held(*GOOD_HELD))
     monkeypatch.setenv("CM_USAGE_METERS_DIR", str(tmp_path))
     _main()._install_usage_meters()
     assert isinstance(asset_cm._usage_meters, UsageMeters)
@@ -274,3 +292,186 @@ def test_install_spaces_names_a_folder(restore_state, monkeypatch):
     monkeypatch.setenv("CM_USAGE_METERS_DIR", "   ")
     with pytest.raises(UsageMetersLoadError):
         _main()._install_usage_meters()
+
+
+# -- at start, every variant in the file has a held baseline -----------------
+
+MISSPELT = "M1A2-SEPV3"          # the last letter but one in the wrong case
+
+
+def _refused_start(monkeypatch, folder) -> str:
+    monkeypatch.setenv("CM_USAGE_METERS_DIR", str(folder))
+    with pytest.raises(UsageMetersLoadError) as ei:
+        _main()._install_usage_meters()
+    return str(ei.value)
+
+
+def test_a_misspelt_variant_stops_the_start(
+        restore_state, monkeypatch, tmp_path):
+    assert MISSPELT != "M1A2-SEPv3" and MISSPELT.lower() == "m1a2-sepv3"
+    _write(tmp_path, GOOD.replace("M1A2-SEPv3", MISSPELT))
+    asset_cm.set_baseline_registry(_Held(*GOOD_HELD))
+    message = _refused_start(monkeypatch, tmp_path)
+    assert message == (
+        "usage_meters.yaml: no held baseline has the platform variant of: "
+        "variants entry 1 (2 baseline variant(s) held)")
+    assert asset_cm._usage_meters is None
+
+
+def test_a_refused_start_keeps_what_was_installed(
+        restore_state, monkeypatch, tmp_path):
+    before = UsageMeters({"MRAD_Sensor": ("count:moves",)})
+    asset_cm.set_usage_meters(before)
+    _write(tmp_path, GOOD.replace("M1A2-SEPv3", MISSPELT))
+    asset_cm.set_baseline_registry(_Held(*GOOD_HELD))
+    _refused_start(monkeypatch, tmp_path)
+    assert asset_cm._usage_meters is before
+
+
+@pytest.mark.parametrize("held, places", [
+    (("MRAD_Sensor",), "variants entry 1"),
+    (("M1A2-SEPv3",), "variants entry 2"),
+    ((), "variants entry 1, variants entry 2"),
+    (("UH-60M",), "variants entry 1, variants entry 2"),
+    (("m1a2-sepv3", "MRAD_Sensor"), "variants entry 1"),
+    (("M1A2-SEPv3 ", "MRAD_Sensor"), "variants entry 1"),
+    (("M1A2-SEPv3", "MRAD_Sensor "), "variants entry 2"),
+    (("M1A2", "MRAD_Sensor"), "variants entry 1"),
+])
+def test_each_entry_with_no_held_baseline_is_named_by_its_place(
+        restore_state, monkeypatch, tmp_path, held, places):
+    _write(tmp_path, GOOD)
+    asset_cm.set_baseline_registry(_Held(*held))
+    message = _refused_start(monkeypatch, tmp_path)
+    assert message == (
+        "usage_meters.yaml: no held baseline has the platform variant of: "
+        f"{places} ({len(held)} baseline variant(s) held)")
+    assert asset_cm._usage_meters is None
+
+
+def test_the_refusal_carries_no_name_from_the_file_and_no_path(
+        restore_state, monkeypatch, tmp_path):
+    _write(tmp_path, GOOD.replace("M1A2-SEPv3", MARK))
+    asset_cm.set_baseline_registry(_Held(*GOOD_HELD))
+    message = _refused_start(monkeypatch, tmp_path)
+    assert MARK not in message
+    assert str(tmp_path) not in message
+    for name in GOOD_HELD:
+        assert name not in message
+
+
+def test_the_place_is_the_place_in_the_file_not_in_sorted_order(
+        restore_state, monkeypatch, tmp_path):
+    text = (
+        "schema_version: 1\n"
+        "variants:\n"
+        "  Zulu:\n    meters: []\n"
+        "  Alpha:\n    meters: []\n"
+        "  Mike:\n    meters: []\n")
+    _write(tmp_path, text)
+    asset_cm.set_baseline_registry(_Held("Alpha", "Mike"))
+    assert "of: variants entry 1 (" in _refused_start(monkeypatch, tmp_path)
+    asset_cm.set_baseline_registry(_Held("Zulu", "Mike"))
+    assert "of: variants entry 2 (" in _refused_start(monkeypatch, tmp_path)
+
+
+def test_a_held_baseline_with_no_entry_does_not_stop_the_start(
+        restore_state, monkeypatch, tmp_path):
+    _write(tmp_path, GOOD)
+    asset_cm.set_baseline_registry(_Held(*GOOD_HELD, "UH-60M", "Other"))
+    monkeypatch.setenv("CM_USAGE_METERS_DIR", str(tmp_path))
+    _main()._install_usage_meters()
+    assert asset_cm._usage_meters.variants() == GOOD_HELD
+
+
+def test_a_file_with_no_variants_starts_whatever_is_held(
+        restore_state, monkeypatch, tmp_path):
+    _write(tmp_path, "schema_version: 1\nvariants: {}\n")
+    monkeypatch.setenv("CM_USAGE_METERS_DIR", str(tmp_path))
+    for held in ((), GOOD_HELD):
+        asset_cm.set_usage_meters(None)
+        asset_cm.set_baseline_registry(_Held(*held))
+        _main()._install_usage_meters()
+        assert asset_cm._usage_meters.variants() == ()
+
+
+def test_a_named_folder_with_no_baselines_installed_stops_the_start(
+        restore_state, monkeypatch, tmp_path):
+    """Nothing is installed when the baselines were never loaded: "none
+    held" is not taken from "not asked yet"."""
+    _write(tmp_path, "schema_version: 1\nvariants: {}\n")
+    monkeypatch.setenv("CM_USAGE_METERS_DIR", str(tmp_path))
+    with pytest.raises(RuntimeError) as ei:
+        _main()._install_usage_meters()
+    assert not isinstance(ei.value, UsageMetersLoadError)
+    assert asset_cm._usage_meters is None
+
+
+def test_a_bad_file_is_refused_before_the_baselines_are_asked_for(
+        restore_state, monkeypatch, tmp_path):
+    _write(tmp_path, BAD["version_2"])
+    message = _refused_start(monkeypatch, tmp_path)
+    assert "schema_version" in message
+
+
+def test_with_no_folder_named_the_baselines_are_not_asked_for(
+        restore_state, monkeypatch):
+    class _Never:
+        def all_variants(self):
+            raise AssertionError("asked")
+    asset_cm.set_baseline_registry(_Never())
+    _main()._install_usage_meters()
+    assert asset_cm._usage_meters is None
+
+
+def test_the_shipped_copy_starts_with_the_shipped_baselines(
+        restore_state, monkeypatch):
+    from baselines.loader import make_registry
+    registry = make_registry(REAL_BASELINES_DIR)
+    asset_cm.set_baseline_registry(registry)
+    monkeypatch.setenv("CM_USAGE_METERS_DIR", str(CONTRACT_COPY))
+    _main()._install_usage_meters()
+    assert list(asset_cm._usage_meters.variants()) == sorted(
+        registry.all_variants())
+
+
+def test_the_shipped_copy_with_one_baseline_short_stops_the_start(
+        restore_state, monkeypatch, tmp_path):
+    """Each shipped baseline in turn is left out of the folder the
+    registry reads; the entry that then has no baseline is the one named."""
+    import shutil
+    from baselines.loader import make_registry
+    files = sorted(REAL_BASELINES_DIR.glob("*.yaml"))
+    in_file = load(CONTRACT_COPY).in_file_order()
+    assert len(files) == len(in_file) == 4
+    full = make_registry(REAL_BASELINES_DIR)
+    seen = set()
+    for n, left_out in enumerate(files):
+        folder = tmp_path / f"short-{n}"
+        folder.mkdir()
+        for f in files:
+            if f != left_out:
+                shutil.copy(f, folder / f.name)
+        registry = make_registry(folder)
+        gone = set(full.all_variants()) - set(registry.all_variants())
+        assert len(gone) == 1
+        place = in_file.index(gone.pop()) + 1
+        seen.add(place)
+        asset_cm.set_baseline_registry(registry)
+        message = _refused_start(monkeypatch, CONTRACT_COPY)
+        assert message == (
+            "usage_meters.yaml: no held baseline has the platform variant "
+            f"of: variants entry {place} (3 baseline variant(s) held)")
+        assert asset_cm._usage_meters is None
+    assert seen == {1, 2, 3, 4}
+
+
+def test_the_check_takes_any_collection_of_held_names():
+    um = UsageMeters({"B": (), "A": ("count:moves",)})
+    assert um.in_file_order() == ("B", "A")
+    for held in (["A", "B"], ("B", "A"), {"A", "B"}, iter(["A", "B", "C"])):
+        assert check_variants_are_held(um, held) is None
+    with pytest.raises(UsageMetersLoadError) as ei:
+        check_variants_are_held(um, ["A", "A", "C"])
+    assert str(ei.value).endswith(
+        "of: variants entry 1 (2 baseline variant(s) held)")
