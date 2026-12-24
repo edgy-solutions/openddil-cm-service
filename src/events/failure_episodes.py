@@ -5,17 +5,19 @@ Shared by the per-close emit (events/asset_cm.py) and the backfill
 episode. The projector copies the shape byte-for-byte; the golden file
 src/tests/golden/failure_episode_record.json is the contract.
 
-A record may carry two optional keys, condition_ref and usage_at_open: the
-asset's condition and usage frozen when the episode opened (ADR-0051 section
-2). They appear only when the episode has them, so a record for an episode
-with nothing frozen is unchanged. A copied value leaves only when its source
+A record may carry three optional keys, condition_ref, usage_at_open and
+usage_at_close: the asset's condition and usage frozen when the episode opened
+(ADR-0051 section 2), and the usage read when it closed (section 3, under the
+same label rule). They appear only when the episode has them, so a record for
+an episode with nothing frozen is unchanged. A copied value leaves only when its source
 label equals the record's label; otherwise that part is a withheld marker.
 The comparison is exact: no case folding, no trimming, and the release
 lists must hold the same entries (order and repeats aside). That a source
 row was too large to copy is told under the same rule, since it is read
 from the row. The golden file
 src/tests/golden/failure_episode_record_with_context.json is the contract
-for the two keys.
+for the first two keys; failure_episode_record_with_close_usage.json adds
+usage_at_close.
 
 The two sides treat an undeclared release list differently. A source row
 with none (missing or null) equals no record, so nothing read from it
@@ -145,7 +147,7 @@ def wire_condition(cond, nation, releasable) -> dict:
 
 
 def wire_usage(usage, nation, releasable) -> dict:
-    """The wire form of a stored usage_at_open. Pure; never raises."""
+    """The wire form of a stored usage_at_open or usage_at_close. Pure; never raises."""
     usage = usage if isinstance(usage, dict) else {}
     meters = usage.get("meters") if isinstance(usage.get("meters"), dict) else {}
     return {"read_at_ns": _wire_ns(usage.get("read_at_ns")),
@@ -156,7 +158,8 @@ def wire_usage(usage, nation, releasable) -> dict:
 
 def withheld_parts(labels: dict | None, episode: dict) -> list[str]:
     """Names of the parts of the record that went out as withheld, in order:
-    condition_ref.windows, condition_ref.latest, then the two usage meters."""
+    condition_ref.windows, condition_ref.latest, the two usage_at_open
+    meters, then the two usage_at_close meters."""
     ep = episode or {}
     labels = labels or {}
     nation = labels.get("originator_nation") or ""
@@ -169,6 +172,10 @@ def withheld_parts(labels: dict | None, episode: dict) -> list[str]:
     if ep.get("usage_at_open") is not None:
         usage = wire_usage(ep["usage_at_open"], nation, releasable)
         out += [f"usage_at_open.{k}" for k in _METERS
+                if usage["meters"][k]["status"] == "withheld"]
+    if ep.get("usage_at_close") is not None:
+        usage = wire_usage(ep["usage_at_close"], nation, releasable)
+        out += [f"usage_at_close.{k}" for k in _METERS
                 if usage["meters"][k]["status"] == "withheld"]
     return out
 
@@ -186,7 +193,7 @@ def build_record(
     non-empty string) is refused as no_tier; a record is never the hub's for
     lack of one.
     episode: a ClosedEpisodeRecord as a dict (the stored form). Its optional
-    condition_ref and usage_at_open, when not None, are added as keys in their
+    condition_ref, usage_at_open and usage_at_close, when not None, are added as keys in their
     wire form (wire_condition, wire_usage); a malformed stored value becomes a
     malformed marker, never a raise.
     """
@@ -236,6 +243,8 @@ def build_record(
         obj["condition_ref"] = wire_condition(ep["condition_ref"], nation, releasable)
     if ep.get("usage_at_open") is not None:
         obj["usage_at_open"] = wire_usage(ep["usage_at_open"], nation, releasable)
+    if ep.get("usage_at_close") is not None:
+        obj["usage_at_close"] = wire_usage(ep["usage_at_close"], nation, releasable)
     return json.dumps(obj, sort_keys=True).encode("utf-8"), None
 
 
