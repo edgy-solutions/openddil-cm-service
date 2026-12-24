@@ -64,10 +64,12 @@ from as_maintained.store_read import (
     read_declared_baseline,
     read_maintained_history,
     read_manual_discrepancies,
+    read_withheld_closes,
 )
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
 from events import failure_episodes as fe
+from metrics import cm_failure_episode_release_total
 from metrics import cm_failure_episode_withheld_total
 from discrepancy.analyzer import (
     compute_discrepancies,
@@ -97,6 +99,8 @@ RECHECK_MIN_DELAY_S = int(os.getenv("CM_RECHECK_MIN_DELAY_S", "30"))
 # Restate state keys (constants to avoid stringly-typed typos).
 _KEY_AM_STATE = "am_state"
 _KEY_NEXT_RECHECK = "next_recheck_ns"
+# True once this asset's withheld-close release or catch-up has run.
+_KEY_WITHHELD_CATCH_UP = "withheld_catch_up_done"
 
 # Module-level baseline registry — initialized by main.py on app startup and
 # referenced from handlers. Tests inject their own via set_baseline_registry().
@@ -187,6 +191,9 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
         # more to do.
         return
 
+    # Read before this event's labels and tier land: see _release_withheld_closes.
+    exportable_before = _exportable(record)
+
     # Phase 6b §A: refresh origin-node provenance from the inbound event so
     # subsequent emissions from recheck_compliance / decommission inherit
     # the latest edge attribution.
@@ -215,7 +222,13 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
+    # Scheduled first, so a release that raises (store down) cannot leave
+    # the asset with no recheck.
     await _schedule_next_recheck(ctx, record, now_ns)
+    if not exportable_before and _exportable(record):
+        await _release_withheld_closes(ctx, record)
+    elif exportable_before:
+        await _catch_up_withheld_closes(ctx, record)
 
 
 @asset_cm.handler(
@@ -286,7 +299,10 @@ async def recheck_compliance(ctx: restate.ObjectContext, _: dict | None = None) 
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
+    # Scheduled first, so a catch-up that raises (store down) cannot leave
+    # the asset with no recheck.
     await _schedule_next_recheck(ctx, record, now_ns)
+    await _catch_up_withheld_closes(ctx, record)
 
 
 @asset_cm.handler("decommission")
@@ -1003,20 +1019,37 @@ async def _withhold_fault_before_telemetry(
 async def _emit_failure_episode(
     ctx: restate.ObjectContext,
     record: AsMaintainedRecord,
-    closed: ClosedEpisodeRecord,
-) -> None:
+    closed: ClosedEpisodeRecord | dict,
+    *,
+    release: bool = False,
+) -> bool:
     """Publish one closed episode to failure-episodes, once per close.
 
     Journaled through ctx.run, so a handler retry does not re-publish. A
-    refusal publishes nothing and is logged; the close itself is unchanged.
+    refusal publishes nothing to failure-episodes and is logged; the close
+    itself is unchanged. Returns True when the record was published.
+
+    release=True is the late emit of a close withheld for want of labels or a
+    tier (_release_withheld_closes). Same builder, same labels and tier as a
+    close made now. A record it still refuses publishes nothing at all: its
+    withheld record is already on failure-episodes-withheld.
     """
+    ep = closed if isinstance(closed, dict) else dataclasses.asdict(closed)
     value, refusal = fe.build_record(
         record.asset_id,
         {"originator_nation": record.originator_nation,
          "releasable_to": record.releasable_to},
         {"edge_id": record.edge_id, "region_id": record.region_id},
-        dataclasses.asdict(closed),
+        ep,
     )
+    if refusal is not None and release:
+        logger.warning(
+            "failure_episode_release_kept reason=%s asset_id=%s discrepancy_id=%s",
+            refusal["reason"], refusal["asset_id"], refusal["discrepancy_id"],
+        )
+        cm_failure_episode_release_total.labels(
+            outcome="kept", reason=refusal["reason"]).inc()
+        return False
     if refusal is not None:
         logger.warning(
             "failure_episode_refused reason=%s asset_id=%s discrepancy_id=%s",
@@ -1027,7 +1060,7 @@ async def _emit_failure_episode(
             {"originator_nation": record.originator_nation,
              "releasable_to": record.releasable_to},
             {"edge_id": record.edge_id, "region_id": record.region_id},
-            dataclasses.asdict(closed), refusal, "emit",
+            ep, refusal, "emit",
         )
         await ctx.run(
             "publish-failure-episode-withheld",
@@ -1039,15 +1072,214 @@ async def _emit_failure_episode(
         )
         cm_failure_episode_withheld_total.labels(
             stage="emit", reason=refusal["reason"]).inc()
-        return
+        return False
     await ctx.run(
-        "publish-failure-episode",
+        "publish-failure-episode-release" if release else "publish-failure-episode",
         lambda: _publish_kafka(  # produces: failure-episodes
             topic=fe.TOPIC,
             key=record.asset_id,
             value=value,
         ),
     )
+    return True
+
+
+def _exportable(record: AsMaintainedRecord) -> bool:
+    """True when the record's labels and tier pass the builder's asset-level
+    gate, so a close made now would be published. Both are sticky in observe
+    (set only from a non-empty value), so once True it stays True."""
+    return fe.label_tier_refusal(
+        {"originator_nation": record.originator_nation,
+         "releasable_to": record.releasable_to},
+        {"edge_id": record.edge_id, "region_id": record.region_id},
+    ) is None
+
+
+async def _release_withheld_closes(
+    ctx: restate.ObjectContext,
+    record: AsMaintainedRecord,
+) -> int:
+    """ADR-0050 amendment 2026-12-09: release the closes the missing
+    declaration withheld. Called once per asset, by observe, on the event
+    that first gives the record both labels and a tier.
+
+    Reads live state first, then the store for closes withheld before a
+    Restate state wipe (the wipe destroys live state; the withheld table
+    survives). A close in both is emitted once, live state winning. A
+    duplicate publish while the projector lags is harmless: failure_episodes
+    keeps the first write. Until that event, every close went through
+    _emit_failure_episode with a record that failed the asset-level gate, so
+    every entry in closed_episodes was withheld for one of the reasons in
+    fe.RELEASABLE_REASONS, or for a per-episode reason the builder still
+    refuses (kept). Each is emitted at most once, by its identity pair
+    (discrepancy_id, detected_at_ns), with its own close time. Not repeated:
+    the gate cannot close again, and the publishes are journaled.
+
+    A second close in live state with a pair already read is counted under
+    release_skipped with reason duplicate_pair. Each store body read but not
+    emitted is counted under release_skipped with its own reason:
+    body_not_object, episode_not_object, in_live_state (its pair was already
+    read from live state) or duplicate_pair (a second row with one pair). With no store configured the table is not read,
+    release_skipped is counted with reason no_store, and the catch-up key is
+    not set: the catch-up reads the table on the asset's first run once a
+    store is configured.
+
+    Returns the number released.
+    """
+    seen: set[tuple[str, int]] = set()
+    released = 0
+    skipped: dict[str, int] = {}
+
+    def _skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+        cm_failure_episode_release_total.labels(
+            outcome="release_skipped", reason=reason).inc()
+
+    for closed in record.closed_episodes:
+        ident = (closed.discrepancy_id, int(closed.detected_at_ns or 0))
+        if ident in seen:
+            _skip("duplicate_pair")
+            continue
+        seen.add(ident)
+        if await _emit_failure_episode(ctx, record, closed, release=True):
+            released += 1
+            cm_failure_episode_release_total.labels(
+                outcome="released", reason="").inc()
+    live_pairs = set(seen)
+    stored_released = 0
+
+    has_store = store_configured()
+    if has_store:
+        dsn = _store_dsn
+        reasons = sorted(fe.RELEASABLE_REASONS)
+
+        async def _read_withheld() -> list[dict]:
+            return await read_withheld_closes(dsn, record.asset_id, reasons)
+
+        bodies = await ctx.run("restore-withheld-closes", _read_withheld)
+        for body in bodies or []:
+            if not isinstance(body, dict):
+                _skip("body_not_object")
+                continue
+            ep = body.get("episode")
+            if not isinstance(ep, dict):
+                _skip("episode_not_object")
+                continue
+            ident = (ep.get("discrepancy_id") or "",
+                     int(ep.get("detected_at_ns") or 0))
+            if ident in live_pairs:
+                _skip("in_live_state")
+                continue
+            if ident in seen:
+                _skip("duplicate_pair")
+                continue
+            seen.add(ident)
+            if await _emit_failure_episode(ctx, record, ep, release=True):
+                released += 1
+                stored_released += 1
+                cm_failure_episode_release_total.labels(
+                    outcome="released", reason="store").inc()
+    else:
+        _skip("no_store")
+    if seen or skipped:
+        logger.info(
+            "failure_episode_release asset_id=%s released=%d kept=%d "
+            "from_store=%d skipped=%s",
+            record.asset_id, released, len(seen) - released, stored_released,
+            ",".join(f"{k}:{v}" for k, v in sorted(skipped.items())) or "0",
+        )
+    if has_store:
+        # Only once the table has been read: with no store the catch-up
+        # stays owed, so a store configured later is still read.
+        ctx.set(_KEY_WITHHELD_CATCH_UP, True)
+    return released
+
+
+async def _catch_up_withheld_closes(
+    ctx: restate.ObjectContext,
+    record: AsMaintainedRecord,
+) -> int:
+    """ADR-0050 amendment, rule 5 (ruled 2026-12-23): the one-time catch-up
+    of closes withheld before this code was deployed. An asset that was already
+    exportable then never makes the not-exportable to exportable transition
+    that _release_withheld_closes waits for, so its withheld closes would
+    stay withheld. Runs once per asset (the _KEY_WITHHELD_CATCH_UP key),
+    on its next observe or scheduled recheck.
+
+    Reads only the store's withheld table. A close in live state that is
+    absent from the table is not emitted: the asset was exportable, so it was
+    published when it closed or refused for its own reason. A close in both
+    is emitted from live state. Each identity pair is emitted at most once.
+
+    With no store configured the catch-up is skipped and counted
+    (catch_up_skipped, no_store) on every run, and the key is not set: the
+    asset is caught up on its first run once a store is configured. Each
+    body read but not emitted is counted under catch_up_skipped with its own
+    reason (body_not_object, episode_not_object, duplicate_pair); a close the
+    builder still refuses is counted as kept with the builder's reason.
+
+    Returns the number released.
+    """
+    if await ctx.get(_KEY_WITHHELD_CATCH_UP, type_hint=bool):
+        return 0
+    if not _exportable(record):
+        return 0
+    if not store_configured():
+        logger.info(
+            "failure_episode_catch_up asset_id=%s skipped=no_store "
+            "(not marked done; runs again once a store is configured)",
+            record.asset_id)
+        cm_failure_episode_release_total.labels(
+            outcome="catch_up_skipped", reason="no_store").inc()
+        return 0
+    dsn = _store_dsn
+    reasons = sorted(fe.RELEASABLE_REASONS)
+
+    async def _read_withheld() -> list[dict]:
+        return await read_withheld_closes(dsn, record.asset_id, reasons)
+
+    bodies = await ctx.run("catch-up-withheld-closes", _read_withheld)
+    live = {
+        (c.discrepancy_id, int(c.detected_at_ns or 0)): c
+        for c in record.closed_episodes
+    }
+    seen: set[tuple[str, int]] = set()
+    released = 0
+    skipped: dict[str, int] = {}
+
+    def _skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+        cm_failure_episode_release_total.labels(
+            outcome="catch_up_skipped", reason=reason).inc()
+
+    for body in bodies or []:
+        if not isinstance(body, dict):
+            _skip("body_not_object")
+            continue
+        ep = body.get("episode")
+        if not isinstance(ep, dict):
+            _skip("episode_not_object")
+            continue
+        ident = (ep.get("discrepancy_id") or "",
+                 int(ep.get("detected_at_ns") or 0))
+        if ident in seen:
+            _skip("duplicate_pair")
+            continue
+        seen.add(ident)
+        if await _emit_failure_episode(
+                ctx, record, live.get(ident, ep), release=True):
+            released += 1
+            cm_failure_episode_release_total.labels(
+                outcome="released", reason="catch_up").inc()
+    if seen or skipped:
+        logger.info(
+            "failure_episode_catch_up asset_id=%s released=%d kept=%d "
+            "skipped=%s",
+            record.asset_id, released, len(seen) - released,
+            ",".join(f"{k}:{v}" for k, v in sorted(skipped.items())) or "0",
+        )
+    ctx.set(_KEY_WITHHELD_CATCH_UP, True)
+    return released
 
 
 async def _emit_tactical_event(
