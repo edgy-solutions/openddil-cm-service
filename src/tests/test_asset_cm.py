@@ -1081,7 +1081,7 @@ def no_history_by_default(monkeypatch):
 
 @pytest.fixture
 def store_dsn(monkeypatch):
-    async def no_open_read(dsn, asset_id, as_of_ns):
+    async def no_open_read(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
         # The fake DSN names no real host. A test that opens an episode with
         # the store on gets a refusal here, which the service records as not
         # read, and never a driver call or a name lookup.
@@ -2422,13 +2422,13 @@ def close_store(monkeypatch):
     calls: list[tuple] = []
     box = {"error": None}
 
-    async def fake_usage(dsn, asset_id, as_of_ns):
+    async def fake_usage(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
         calls.append((dsn, asset_id, as_of_ns))
         if box["error"] is not None:
             raise box["error"]
         return json.loads(json.dumps(_CLOSE_RESULT))
 
-    async def fake_open(dsn, asset_id, as_of_ns):
+    async def fake_open(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
         nr = {"status": "not_read", "reason": "store_error"}
         return {"windows": dict(nr), "latest": dict(nr),
                 "meters": {"count:rounds": dict(nr), "count:moves": dict(nr)}}
@@ -2672,3 +2672,93 @@ def test_usage_close_counter_moves_once_per_meter(close_store):
     _resolve(ctx2)
     assert {k: val(k, "read") - read0[k] for k in keys} == {k: 1 for k in keys}
     assert {k: val(k, "not_read") - nr0[k] for k in keys} == {k: 1 for k in keys}
+
+
+# ---------------------------------------------------------------------------
+# store_read with a named list of meter kinds.
+# ---------------------------------------------------------------------------
+
+def _no_connect(monkeypatch):
+    from as_maintained import store_read
+    calls = []
+
+    async def fake_connect(dsn, **kw):
+        calls.append(dsn)
+        raise AssertionError("must not connect")
+
+    monkeypatch.setattr(store_read.asyncpg, "connect", fake_connect)
+    return calls
+
+
+def _read_with(monkeypatch, conn, fn_name, **kw):
+    from as_maintained import store_read
+
+    async def fake_connect(dsn, **k):
+        return conn
+
+    monkeypatch.setattr(store_read.asyncpg, "connect", fake_connect)
+    fn = getattr(store_read, fn_name)
+    return asyncio.run(fn(_FAKE_DSN, "a1", 1_700_000_100_123_456_789, **kw))
+
+
+def test_read_usage_named_kind_runs_only_its_statements(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result = _read_with(monkeypatch, conn, "read_usage", meters=("count:moves",))
+    assert [q for q, _ in conn.issued] == [sr.SQL_MOVES, sr.SQL_MOVES_LABELS]
+    assert list(result["meters"]) == ["count:moves"]
+
+
+def test_read_open_context_named_kind_runs_only_its_statements(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result = _read_with(monkeypatch, conn, "read_open_context",
+                        meters=("count:moves",))
+    assert [q for q, _ in conn.issued] == [
+        sr.SQL_WINDOWS, sr.SQL_LATEST, sr.SQL_MOVES, sr.SQL_MOVES_LABELS]
+    assert list(result["meters"]) == ["count:moves"]
+
+
+def test_meters_come_back_in_the_order_given(monkeypatch):
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result = _read_with(monkeypatch, conn, "read_usage",
+                        meters=("count:moves", "count:rounds"))
+    assert list(result["meters"]) == ["count:moves", "count:rounds"]
+
+
+@pytest.mark.parametrize("fn_name", ["read_usage", "read_open_context"])
+def test_unknown_meter_kind_raises_before_connecting(monkeypatch, fn_name):
+    from as_maintained import store_read
+    calls = _no_connect(monkeypatch)
+    with pytest.raises(ValueError):
+        asyncio.run(getattr(store_read, fn_name)(
+            _FAKE_DSN, "a1", 1, meters=("count:rounds", "duration:emitting")))
+    assert calls == []
+
+
+def test_read_usage_with_no_kinds_opens_no_connection(monkeypatch):
+    from as_maintained import store_read
+    calls = _no_connect(monkeypatch)
+    assert asyncio.run(
+        store_read.read_usage(_FAKE_DSN, "a1", 1, meters=())) == {"meters": {}}
+    assert calls == []
+
+
+def test_read_open_context_with_no_kinds_reads_parts_only(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result = _read_with(monkeypatch, conn, "read_open_context", meters=())
+    assert [q for q, _ in conn.issued] == [sr.SQL_WINDOWS, sr.SQL_LATEST]
+    assert result["meters"] == {}
+    assert result["windows"]["status"] == "copied"
+
+
+def test_default_meters_read_both_in_the_old_order(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result = _read_with(monkeypatch, conn, "read_open_context")
+    assert [q for q, _ in conn.issued] == [
+        sr.SQL_WINDOWS, sr.SQL_LATEST, sr.SQL_ROUNDS, sr.SQL_ROUNDS_LABELS,
+        sr.SQL_MOVES, sr.SQL_MOVES_LABELS]
+    assert list(result["meters"]) == ["count:rounds", "count:moves"]
+    assert sr.READABLE_METERS == ("count:rounds", "count:moves")

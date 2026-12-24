@@ -49,6 +49,7 @@ from prometheus_client.exposition import MetricsHandler
 sys.path.insert(0, str(Path(__file__).parent))
 
 from baselines.loader import make_registry, parse_dirs_env
+from usage_meters.loader import load as load_usage_meters
 from events import asset_cm
 import producer_health
 
@@ -179,6 +180,19 @@ def _install_baselines() -> None:
                 [str(d) for d in registry.directories()])
 
 
+def _install_usage_meters() -> None:
+    folder = os.getenv("CM_USAGE_METERS_DIR", "")
+    if not folder:
+        logger.info(
+            "No usage-meter folder named (CM_USAGE_METERS_DIR); "
+            "count:rounds and count:moves are read for every asset")
+        return
+    declarations = load_usage_meters(folder)
+    asset_cm.set_usage_meters(declarations)
+    logger.info("Usage meters installed (%d variant(s))",
+                len(declarations.variants()))
+
+
 async def _run_server(producer: Producer) -> None:
     """Run the Restate ASGI app under hypercorn."""
     import restate
@@ -264,6 +278,7 @@ def main() -> None:
     _configure_logging()
     _start_metrics_server()
     _install_baselines()
+    _install_usage_meters()
     _install_store_dsn()
     producer = _build_producer()
     _install_kafka_publisher(producer)

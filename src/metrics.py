@@ -42,6 +42,12 @@ cm_episode_usage_close_read_total = Counter(
     ["meter", "status"],
 )
 
+cm_episode_usage_not_declared_total = Counter(
+    "cm_episode_usage_not_declared_total",
+    "Episode usage reads skipped because no meter is declared, by reason",
+    ["at", "reason"],
+)
+
 cm_failure_episode_part_withheld_total = Counter(
     "cm_failure_episode_part_withheld_total",
     "Parts of a failure-episode record sent as withheld (label differs)",

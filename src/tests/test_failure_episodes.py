@@ -1309,13 +1309,13 @@ def store(monkeypatch):
     calls: list[tuple] = []
     box = {"result": _STORE_RESULT, "error": None}
 
-    async def fake(dsn, asset_id, as_of_ns):
+    async def fake(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
         calls.append((dsn, asset_id, as_of_ns))
         if box["error"] is not None:
             raise box["error"]
         return copy.deepcopy(box["result"])
 
-    async def no_close_read(dsn, asset_id, as_of_ns):
+    async def no_close_read(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
         # These tests are about the open. The close read gets a refusal
         # here, so no test in this file reaches a real driver or a name
         # lookup; test_asset_cm.py covers the close read with its own fake.
@@ -1463,3 +1463,275 @@ def test_backfill_matches_live_emit_with_context(store, published):
     (back,) = [o for o in out if o[0] == fe.TOPIC]
     assert back[2] == live[2]
     assert b"condition_ref" in back[2]
+
+
+# -- usage meters declared per platform variant -----------------------------
+
+from usage_meters.loader import UsageMeters
+from metrics import cm_episode_usage_not_declared_total as _nd_counter
+
+_NR_STORE = {"status": "not_read", "reason": "store_error"}
+_NR_NO_READER = {"status": "not_read", "reason": "no_reader"}
+
+
+def _counter_value(at, reason):
+    return _nd_counter.labels(at=at, reason=reason)._value.get()
+
+
+@pytest.fixture
+def declared(monkeypatch):
+    """Records the meters each read is asked for. Both reads are patched, so
+    nothing reaches a driver or a name lookup. The fakes answer for the kinds
+    asked, from the fixed meter shapes below."""
+    monkeypatch.delenv("PGHOST", raising=False)
+    box = {"open": [], "close": [], "error": None}
+    shapes = {
+        "count:rounds": _STORE_RESULT["meters"]["count:rounds"],
+        "count:moves": _STORE_RESULT["meters"]["count:moves"]}
+
+    async def open_read(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
+        box["open"].append(tuple(meters))
+        if box["error"] is not None:
+            raise box["error"]
+        out = copy.deepcopy(_STORE_RESULT)
+        out["meters"] = {k: copy.deepcopy(shapes[k]) for k in meters}
+        return out
+
+    async def close_read(dsn, asset_id, as_of_ns, meters=asset_cm.READABLE_METERS):
+        box["close"].append(tuple(meters))
+        if box["error"] is not None:
+            raise box["error"]
+        return {"meters": {k: copy.deepcopy(shapes[k]) for k in meters}}
+
+    monkeypatch.setattr(asset_cm, "read_open_context", open_read)
+    monkeypatch.setattr(asset_cm, "read_usage", close_read)
+    yield box
+    asset_cm.set_store_dsn(None)
+    asset_cm.set_usage_meters(None)
+
+
+def _variant_of(ctx):
+    bid = ctx._state["am_state"]["baseline_id"]
+    return asset_cm._baseline_by_id(bid).platform_variant
+
+
+def _declare(ctx, kinds, variant=None):
+    """Install declarations for the asset's variant (or the named one)."""
+    variant = variant or _variant_of(ctx)
+    asset_cm.set_usage_meters(UsageMeters({variant: tuple(kinds)}))
+
+
+def _closed(ctx):
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    return closed
+
+
+def _open_close(ctx):
+    _open(ctx)
+    ctx._now_ns += 60 * 10**9
+    _close(ctx)
+    return _closed(ctx)
+
+
+def _emitted_usage(published, key):
+    (rec,) = _fe(published)
+    return json.loads(rec[2])[key]
+
+
+def test_both_kinds_declared_is_byte_identical_to_no_declarations(
+        declared, published):
+    ctx = _store_ctx()
+    c1 = _open_close(ctx)
+    base_state = copy.deepcopy(ctx._state["am_state"])
+    base_rec = _fe(published)[0][2]
+    published.clear()
+    asset_cm.set_store_dsn(None)       # observe reads the store when it is on
+    ctx2 = _store_ctx()
+    _declare(ctx2, ("count:moves", "count:rounds"))
+    c2 = _open_close(ctx2)
+    assert c2 == c1
+    assert ctx2._state["am_state"] == base_state
+    assert _fe(published)[0][2] == base_rec
+    assert "status" not in c2["usage_at_open"]
+    assert declared["open"] == [("count:rounds", "count:moves")] * 2
+    assert declared["close"] == [("count:rounds", "count:moves")] * 2
+
+
+def test_only_rounds_declared(declared, published):
+    ctx = _store_ctx()
+    _declare(ctx, ("count:rounds",))
+    closed = _open_close(ctx)
+    assert declared["open"] == [("count:rounds",)]
+    assert declared["close"] == [("count:rounds",)]
+    assert list(closed["usage_at_open"]["meters"]) == ["count:rounds"]
+    assert list(closed["usage_at_close"]["meters"]) == ["count:rounds"]
+    for key in ("usage_at_open", "usage_at_close"):
+        assert list(_emitted_usage(published, key)["meters"]) == ["count:rounds"]
+
+
+@pytest.mark.parametrize("how", ["not_listed", "none_listed", "unknown"])
+def test_nothing_declared(declared, published, how):
+    reason = {"not_listed": "variant_not_listed", "none_listed": "none_listed",
+              "unknown": "variant_unknown"}[how]
+    ctx = _store_ctx()
+    if how == "not_listed":
+        _declare(ctx, ("count:rounds",), variant="NO_SUCH_VARIANT")
+    elif how == "none_listed":
+        _declare(ctx, ())
+    else:
+        asset_cm.set_usage_meters(UsageMeters({"X": ("count:rounds",)}))
+        ctx._now_ns += 1
+    before_open = _counter_value("open", reason)
+    before_close = _counter_value("close", reason)
+    if how == "unknown":
+        # An episode whose frozen baseline id matches no loaded baseline.
+        orig = asset_cm._baseline_by_id
+        asset_cm._baseline_by_id = lambda bid: None
+    try:
+        closed = _open_close(ctx)
+    finally:
+        if how == "unknown":
+            asset_cm._baseline_by_id = orig
+    entry = closed
+    now = entry["detected_at_ns"]
+    assert entry["usage_at_open"] == {
+        "read_at_ns": now, "as_of_ns": now, "meters": {},
+        "status": "not_declared"}
+    assert list(entry["usage_at_open"]) == [
+        "read_at_ns", "as_of_ns", "meters", "status"]
+    assert entry["condition_ref"]["windows"] == _STORE_RESULT["windows"]
+    assert closed["usage_at_close"] == {
+        "read_at_ns": closed["cleared_at_ns"],
+        "as_of_ns": closed["cleared_at_ns"], "meters": {},
+        "status": "not_declared"}
+    assert declared["open"] == [()]
+    assert declared["close"] == []
+    assert _counter_value("open", reason) == before_open + 1
+    assert _counter_value("close", reason) == before_close + 1
+    assert sum(1 for l, _ in ctx.runs
+               if l == "freeze-condition-and-usage-at-open") == 1
+    assert sum(1 for l, _ in ctx.runs if l == "read-usage-at-close") == 1
+    wire = _emitted_usage(published, "usage_at_close")
+    assert wire["status"] == "not_declared" and wire["meters"] == {}
+
+
+def test_emitting_declared_has_no_reader(declared, published):
+    ctx = _store_ctx()
+    _declare(ctx, ("duration:emitting", "count:rounds"))
+    closed = _open_close(ctx)
+    assert declared["open"] == [("count:rounds",)]
+    assert declared["close"] == [("count:rounds",)]
+    for stored in (closed["usage_at_open"], closed["usage_at_close"]):
+        assert list(stored["meters"]) == ["count:rounds", "duration:emitting"]
+        assert stored["meters"]["duration:emitting"] == _NR_NO_READER
+    for key in ("usage_at_open", "usage_at_close"):
+        meters = _emitted_usage(published, key)["meters"]
+        assert list(meters) == ["count:rounds", "duration:emitting"]
+        assert meters["duration:emitting"] == _NR_NO_READER
+
+
+def test_store_error_marks_only_the_declared_kind(declared):
+    declared["error"] = RuntimeError("boom")
+    ctx = _store_ctx()
+    _declare(ctx, ("count:moves",))
+    closed = _open_close(ctx)
+    assert closed["usage_at_open"]["meters"] == {"count:moves": _NR_STORE}
+    assert closed["usage_at_close"]["meters"] == {"count:moves": _NR_STORE}
+
+
+def test_state_follows_the_journaled_value(declared):
+    class Fixed(StubCtx):
+        async def run(self, label, fn):
+            self.runs.append((label, None))
+            if label == "freeze-condition-and-usage-at-open":
+                return {"windows": {"status": "no_row"},
+                        "latest": {"status": "no_row"},
+                        "meters": {"count:moves": dict(_NR_STORE)}}
+            if label == "read-usage-at-close":
+                return {"meters": {}, "usage_status": "not_declared",
+                        "usage_reason": "none_listed"}
+            return await super().run(label, fn)
+
+    base = _store_ctx()
+    ctx = Fixed(key=ASSET, now_ns=base._now_ns)
+    ctx._state = copy.deepcopy(base._state)
+    asset_cm.set_usage_meters(UsageMeters(
+        {_variant_of(base): ("count:rounds",)}))
+    closed = _open_close(ctx)
+    assert closed["usage_at_open"]["meters"] == {"count:moves": _NR_STORE}
+    assert closed["usage_at_close"]["status"] == "not_declared"
+    assert declared["open"] == [] and declared["close"] == []
+
+
+def test_a_journaled_result_from_before_has_no_status(declared):
+    class Old(StubCtx):
+        async def run(self, label, fn):
+            if label == "read-usage-at-close":
+                return {"meters": {"count:rounds": dict(_NR_STORE),
+                                   "count:moves": dict(_NR_STORE)}}
+            return await super().run(label, fn)
+
+    base = _store_ctx()
+    ctx = Old(key=ASSET, now_ns=base._now_ns)
+    ctx._state = copy.deepcopy(base._state)
+    closed = _open_close(ctx)
+    assert "status" not in closed["usage_at_close"]
+
+
+# -- the wire form of declared usage ----------------------------------------
+
+def _stored_usage(**over):
+    u = {"read_at_ns": 5, "as_of_ns": 4, "meters": {
+        "count:rounds": copy.deepcopy(_STORE_RESULT["meters"]["count:rounds"])}}
+    u.update(over)
+    return u
+
+
+def test_wire_not_declared_form():
+    u = _stored_usage(status="not_declared")
+    w = fe.wire_usage(u, "ATL", ["BDR"])
+    assert w == {"read_at_ns": 5, "as_of_ns": 4, "meters": {},
+                 "status": "not_declared"}
+    assert list(w) == ["read_at_ns", "as_of_ns", "meters", "status"]
+    junk = fe.wire_usage({"status": "not_declared", "meters": "x",
+                          "read_at_ns": "y"}, "ATL", ["BDR"])
+    assert junk == {"read_at_ns": 0, "as_of_ns": 0, "meters": {},
+                    "status": "not_declared"}
+
+
+def test_wire_partial_keys_and_unknown_key_left_out():
+    u = _stored_usage()
+    u["meters"]["duration:emitting"] = dict(_NR_NO_READER)
+    u["meters"]["count:bogus"] = {"status": "read", "value": 1}
+    w = fe.wire_usage(u, "ATL", ["BDR"])
+    assert list(w["meters"]) == ["count:rounds", "duration:emitting"]
+    assert w["meters"]["duration:emitting"] == _NR_NO_READER
+    assert w["meters"]["count:rounds"] == {"status": "read", "value": 7}
+
+
+def test_wire_junk_whole_values_unchanged():
+    mal = {"status": "not_read", "reason": "malformed"}
+    for junk in (None, "x", 3, [], {}, {"meters": "x"},
+                 {"meters": {"count:bogus": {}}}):
+        w = fe.wire_usage(junk, "ATL", ["BDR"])
+        assert w["meters"] == {"count:rounds": mal, "count:moves": mal}
+        assert "status" not in w
+
+
+def test_withheld_parts_over_the_wire_keys():
+    other = [{"originator_nation": "ZZZ", "releasable_to": []}]
+    u = _stored_usage()
+    u["meters"]["count:rounds"]["source_labels"] = other
+    ep = {"usage_at_open": u, "usage_at_close": _stored_usage(
+        status="not_declared")}
+    assert fe.withheld_parts(LABELS, ep) == ["usage_at_open.count:rounds"]
+
+
+def test_record_with_not_declared_usage_is_clean(published):
+    ep = _episode(usage_at_open=_stored_usage(status="not_declared"),
+                  usage_at_close=_stored_usage(status="not_declared"))
+    value, refusal = fe.build_record(ASSET, LABELS, TIER, ep)
+    assert refusal is None
+    obj = json.loads(value)
+    assert obj["usage_at_open"]["status"] == "not_declared"
+    assert fe.withheld_parts(LABELS, ep) == []

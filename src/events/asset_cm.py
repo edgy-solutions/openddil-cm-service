@@ -61,6 +61,7 @@ from as_maintained.persistence_model import (
     ModComplianceRecord,
 )
 from as_maintained.store_read import (
+    READABLE_METERS,
     read_declared_baseline,
     read_maintained_history,
     read_manual_discrepancies,
@@ -69,10 +70,12 @@ from as_maintained.store_read import (
 )
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
+from usage_meters.loader import KINDS as _METER_KINDS, UsageMeters
 from events import failure_episodes as fe
 from metrics import (
     cm_episode_context_read_total,
     cm_episode_usage_close_read_total,
+    cm_episode_usage_not_declared_total,
     cm_failure_episode_part_withheld_total,
     cm_failure_episode_withheld_total,
 )
@@ -110,6 +113,11 @@ _KEY_NEXT_RECHECK = "next_recheck_ns"
 _baseline_registry: BaselineRegistry | None = None
 
 
+# Module-level usage-meter declarations -- installed by main.py when a folder
+# is named. None means no declarations: both default meters are read for every
+# asset. Tests inject their own via set_usage_meters().
+_usage_meters: UsageMeters | None = None
+
 _store_dsn: str | None = None
 
 
@@ -130,6 +138,11 @@ def store_configured() -> bool:
 def set_baseline_registry(reg: BaselineRegistry) -> None:
     global _baseline_registry
     _baseline_registry = reg
+
+
+def set_usage_meters(declarations: UsageMeters | None) -> None:
+    global _usage_meters
+    _usage_meters = declarations
 
 
 def _baselines() -> BaselineRegistry:
@@ -1020,6 +1033,32 @@ async def _withhold_fault_before_telemetry(
 
 _METER_KEYS = ("count:rounds", "count:moves")
 _NOT_READ_STORE_ERROR = {"status": "not_read", "reason": "store_error"}
+_NOT_READ_NO_READER = {"status": "not_read", "reason": "no_reader"}
+
+
+def _declared_meters(baseline_id: str) -> tuple[tuple[str, ...], str]:
+    """The meter kinds declared for the variant of an episode's frozen
+    baseline, and the reason when none is: (kinds, reason). With no
+    declarations installed both default meters are read."""
+    if _usage_meters is None:
+        return (_METER_KEYS, "")
+    baseline = _baseline_by_id(baseline_id) if baseline_id else None
+    if baseline is None:
+        return ((), "variant_unknown")
+    kinds = _usage_meters.meters_for(baseline.platform_variant)
+    if kinds is None:
+        return ((), "variant_not_listed")
+    if not kinds:
+        return ((), "none_listed")
+    return (kinds, "")
+
+
+def _usage_form(now_ns: int, as_of_ns: int, result: dict) -> dict:
+    usage = {"read_at_ns": now_ns, "as_of_ns": as_of_ns,
+             "meters": result["meters"]}
+    if result.get("usage_status") == "not_declared":
+        usage["status"] = "not_declared"
+    return usage
 
 
 async def _freeze_condition_and_usage(
@@ -1043,20 +1082,40 @@ async def _freeze_condition_and_usage(
     asset_id = record.asset_id
     as_of_ns = entry.detected_at_ns
 
+    baseline_id = entry.baseline_id
+
     async def _read() -> dict:
+        # Everything that depends on the declarations is decided in here, so
+        # the journaled result is all the code after the step uses.
+        kinds, reason = _declared_meters(baseline_id)
+        readable = tuple(
+            k for k in kinds if k in READABLE_METERS)
         try:
-            return await read_open_context(dsn, asset_id, as_of_ns)
+            result = await read_open_context(
+                dsn, asset_id, as_of_ns, meters=readable)
         except Exception as exc:
             # Class name only: a driver message can carry connection details.
             logger.warning(
                 "episode_condition_read_failed asset_id=%s error=%s",
                 asset_id, type(exc).__name__,
             )
-            return {
+            result = {
                 "windows": dict(_NOT_READ_STORE_ERROR),
                 "latest": dict(_NOT_READ_STORE_ERROR),
-                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in _METER_KEYS},
+                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in readable},
             }
+        result["meters"] = {
+            k: (result["meters"][k] if k in readable
+                else dict(_NOT_READ_NO_READER))
+            for k in _METER_KINDS if k in kinds}
+        if not kinds:
+            result["usage_status"] = "not_declared"
+            result["usage_reason"] = reason
+            logger.warning(
+                "episode_usage_not_declared asset_id=%s at=open reason=%s",
+                asset_id, reason,
+            )
+        return result
 
     result = await ctx.run("freeze-condition-and-usage-at-open", _read)
     entry.condition_ref = {
@@ -1064,16 +1123,15 @@ async def _freeze_condition_and_usage(
         "windows": result["windows"],
         "latest": result["latest"],
     }
-    entry.usage_at_open = {
-        "read_at_ns": now_ns,
-        "as_of_ns": as_of_ns,
-        "meters": result["meters"],
-    }
+    entry.usage_at_open = _usage_form(now_ns, as_of_ns, result)
     parts = [("windows", result["windows"]), ("latest", result["latest"])]
-    parts += [(k, result["meters"][k]) for k in _METER_KEYS]
+    parts += list(result["meters"].items())
     for part, value in parts:
         cm_episode_context_read_total.labels(
             part=part, status=value.get("status", "")).inc()
+    if result.get("usage_status") == "not_declared":
+        cm_episode_usage_not_declared_total.labels(
+            at="open", reason=result.get("usage_reason", "")).inc()
 
 
 async def _read_usage_at_close(
@@ -1097,28 +1155,47 @@ async def _read_usage_at_close(
     asset_id = record.asset_id
     as_of_ns = closed.cleared_at_ns
 
+    baseline_id = closed.baseline_id
+
     async def _read() -> dict:
-        try:
-            return await read_usage(dsn, asset_id, as_of_ns)
-        except Exception as exc:
-            # Class name only: a driver message can carry connection details.
+        kinds, reason = _declared_meters(baseline_id)
+        readable = tuple(
+            k for k in kinds if k in READABLE_METERS)
+        result: dict = {"meters": {}}
+        if readable:
+            try:
+                result = await read_usage(
+                    dsn, asset_id, as_of_ns, meters=readable)
+            except Exception as exc:
+                # Class name only: a driver message can carry connection
+                # details.
+                logger.warning(
+                    "episode_usage_close_read_failed asset_id=%s error=%s",
+                    asset_id, type(exc).__name__,
+                )
+                result = {"meters": {
+                    k: dict(_NOT_READ_STORE_ERROR) for k in readable}}
+        result["meters"] = {
+            k: (result["meters"][k] if k in readable
+                else dict(_NOT_READ_NO_READER))
+            for k in _METER_KINDS if k in kinds}
+        if not kinds:
+            result["usage_status"] = "not_declared"
+            result["usage_reason"] = reason
             logger.warning(
-                "episode_usage_close_read_failed asset_id=%s error=%s",
-                asset_id, type(exc).__name__,
+                "episode_usage_not_declared asset_id=%s at=close reason=%s",
+                asset_id, reason,
             )
-            return {
-                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in _METER_KEYS},
-            }
+        return result
 
     result = await ctx.run("read-usage-at-close", _read)
-    closed.usage_at_close = {
-        "read_at_ns": now_ns,
-        "as_of_ns": as_of_ns,
-        "meters": result["meters"],
-    }
-    for k in _METER_KEYS:
+    closed.usage_at_close = _usage_form(now_ns, as_of_ns, result)
+    for k, m in result["meters"].items():
         cm_episode_usage_close_read_total.labels(
-            meter=k, status=result["meters"][k].get("status", "")).inc()
+            meter=k, status=m.get("status", "")).inc()
+    if result.get("usage_status") == "not_declared":
+        cm_episode_usage_not_declared_total.labels(
+            at="close", reason=result.get("usage_reason", "")).inc()
 
 
 async def _emit_failure_episode(

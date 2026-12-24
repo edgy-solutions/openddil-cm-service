@@ -53,7 +53,7 @@ def has_tier(tier) -> bool:
                for k in ("edge_id", "region_id"))
 
 
-_METERS = ("count:rounds", "count:moves")
+_METERS = ("count:rounds", "count:moves", "duration:emitting")
 
 
 def _norm_label(nation, releasable) -> tuple | None:
@@ -123,6 +123,8 @@ def _wire_meter(meter, nation, releasable) -> dict:
     status = meter.get("status")
     if status == "not_read" and meter.get("reason") == "store_error":
         return {"status": "not_read", "reason": "store_error"}
+    if status == "not_read" and meter.get("reason") == "no_reader":
+        return {"status": "not_read", "reason": "no_reader"}
     value = meter.get("value")
     if (status == "read" and isinstance(value, int)
             and not isinstance(value, bool) and value >= 0
@@ -149,19 +151,29 @@ def wire_condition(cond, nation, releasable) -> dict:
 
 def wire_usage(usage, nation, releasable) -> dict:
     """The wire form of a stored usage_at_open or usage_at_close. Pure; never
-    raises."""
+    raises. A stored status of not_declared goes out with no meters and that
+    status. Otherwise the meters are the known kinds present in the stored
+    meters, in the fixed order; with none present, count:rounds and
+    count:moves go out
+    as malformed."""
     usage = usage if isinstance(usage, dict) else {}
     meters = usage.get("meters") if isinstance(usage.get("meters"), dict) else {}
-    return {"read_at_ns": _wire_ns(usage.get("read_at_ns")),
-            "as_of_ns": _wire_ns(usage.get("as_of_ns")),
+    read_at = _wire_ns(usage.get("read_at_ns"))
+    as_of = _wire_ns(usage.get("as_of_ns"))
+    if usage.get("status") == "not_declared":
+        return {"read_at_ns": read_at, "as_of_ns": as_of, "meters": {},
+                "status": "not_declared"}
+    present = [k for k in _METERS if k in meters] or ["count:rounds", "count:moves"]
+    return {"read_at_ns": read_at, "as_of_ns": as_of,
             "meters": {k: _wire_meter(meters.get(k), nation, releasable)
-                       for k in _METERS}}
+                       for k in present}}
 
 
 def withheld_parts(labels: dict | None, episode: dict) -> list[str]:
     """Names of the parts of the record that went out as withheld, in order:
-    condition_ref.windows, condition_ref.latest, the two usage_at_open
-    meters, then the two usage_at_close meters."""
+    condition_ref.windows, condition_ref.latest, the usage_at_open meters
+    that are withheld, then the usage_at_close meters that are withheld. The
+    meters are those in the wire form of the stored usage, in kind order."""
     ep = episode or {}
     labels = labels or {}
     nation = labels.get("originator_nation") or ""
@@ -173,12 +185,12 @@ def withheld_parts(labels: dict | None, episode: dict) -> list[str]:
                 if cond[k]["status"] == "withheld"]
     if ep.get("usage_at_open") is not None:
         usage = wire_usage(ep["usage_at_open"], nation, releasable)
-        out += [f"usage_at_open.{k}" for k in _METERS
-                if usage["meters"][k]["status"] == "withheld"]
+        out += [f"usage_at_open.{k}" for k, m in usage["meters"].items()
+                if m["status"] == "withheld"]
     if ep.get("usage_at_close") is not None:
         usage = wire_usage(ep["usage_at_close"], nation, releasable)
-        out += [f"usage_at_close.{k}" for k in _METERS
-                if usage["meters"][k]["status"] == "withheld"]
+        out += [f"usage_at_close.{k}" for k, m in usage["meters"].items()
+                if m["status"] == "withheld"]
     return out
 
 
