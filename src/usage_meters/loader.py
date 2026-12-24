@@ -155,6 +155,11 @@ def load(folder) -> UsageMeters:
     if not isinstance(variants, dict):
         raise UsageMetersLoadError(
             f"{FILE_NAME}: variants is not a mapping (found {_type(variants)})")
+    if not variants:
+        # A file that declares nothing is refused like any other bad file:
+        # installed, it would turn every usage into not_read, and a file
+        # emptied by mistake looks the same.
+        raise UsageMetersLoadError(f"{FILE_NAME}: variants lists no variant")
     out: dict[str, tuple[str, ...]] = {}
     for n, (name, entry) in enumerate(variants.items(), start=1):
         where = f"variants entry {n}"

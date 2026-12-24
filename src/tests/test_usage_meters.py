@@ -32,6 +32,12 @@ variants:
 """
 
 
+# The smallest good variants block. A refusal document carries it wherever
+# its fault is somewhere else, so that it differs from a good file in one
+# thing only.
+ONE = "variants:\n  A:\n    meters: []\n"
+
+
 def _write(folder: Path, text: str | bytes) -> Path:
     path = folder / FILE_NAME
     if isinstance(text, bytes):
@@ -50,11 +56,20 @@ def test_good_file(tmp_path):
     assert um.meters_for("other") is None
 
 
-def test_empty_variants(tmp_path):
-    _write(tmp_path, "schema_version: 1\nvariants: {}\n")
+def test_smallest_good_file(tmp_path):
+    _write(tmp_path, "schema_version: 1\n" + ONE)
     um = load(tmp_path)
-    assert um.variants() == ()
-    assert um.meters_for("x") is None
+    assert um.variants() == ("A",)
+    assert um.meters_for("A") == ()
+
+
+@pytest.mark.parametrize("block", ["variants: {}\n", "variants: { }\n",
+                                   "variants:\n  {}\n"])
+def test_a_file_that_lists_no_variant_is_refused(tmp_path, block):
+    _write(tmp_path, "schema_version: 1\n" + block)
+    with pytest.raises(UsageMetersLoadError) as ei:
+        load(tmp_path)
+    assert str(ei.value) == f"{FILE_NAME}: variants lists no variant"
 
 
 def test_immutable(tmp_path):
@@ -71,8 +86,7 @@ def _doc(variants_block: str, head: str = "schema_version: 1\n") -> str:
 BAD = {
     "not_yaml": "a: [unclosed\n",
     "not_yaml_carrying_text": f"{MARK}: [{MARK}\n{MARK}: }}\n",
-    "repeated_top_key": ("schema_version: 1\nschema_version: 1\n"
-                         "variants: {}\n"),
+    "repeated_top_key": "schema_version: 1\nschema_version: 1\n" + ONE,
     "repeated_variant": ("schema_version: 1\nvariants:\n  A:\n    meters: []\n"
                          f"  {MARK}: {{meters: []}}\n  A:\n    meters: []\n"),
     "repeated_inner_key": ("schema_version: 1\nvariants:\n  A:\n"
@@ -80,11 +94,13 @@ BAD = {
     "top_not_mapping": f"- {MARK}\n",
     "top_empty": "",
     "top_missing_key": "schema_version: 1\n",
-    "top_extra_key": f"schema_version: 1\nvariants: {{}}\n{MARK}: 1\n",
-    "version_2": "schema_version: 2\nvariants: {}\n",
-    "version_string": f"schema_version: '{MARK}'\nvariants: {{}}\n",
-    "version_bool": "schema_version: true\nvariants: {}\n",
+    "top_extra_key": f"schema_version: 1\n{ONE}{MARK}: 1\n",
+    "version_2": "schema_version: 2\n" + ONE,
+    "version_string": f"schema_version: '{MARK}'\n{ONE}",
+    "version_bool": "schema_version: true\n" + ONE,
     "variants_not_mapping": f"schema_version: 1\nvariants: [{MARK}]\n",
+    "variants_null": "schema_version: 1\nvariants:\n",
+    "variants_empty": "schema_version: 1\nvariants: {}\n",
     "variant_key_not_string": ("schema_version: 1\nvariants:\n  7:\n"
                                "    meters: []\n"),
     "variant_key_empty": ("schema_version: 1\nvariants:\n  '':\n"
@@ -138,7 +154,7 @@ def test_positions_are_named(tmp_path):
 
 
 def test_not_utf8(tmp_path):
-    _write(tmp_path, b"schema_version: 1\n# \xff\xfe\nvariants: {}\n")
+    _write(tmp_path, b"schema_version: 1\n# \xff\xfe\n" + ONE.encode())
     with pytest.raises(UsageMetersLoadError) as ei:
         load(tmp_path)
     assert str(tmp_path) not in str(ei.value)
@@ -384,22 +400,29 @@ def test_a_held_baseline_with_no_entry_does_not_stop_the_start(
     assert asset_cm._usage_meters.variants() == GOOD_HELD
 
 
-def test_a_file_with_no_variants_starts_whatever_is_held(
+def test_a_file_with_no_variants_stops_the_start_whatever_is_held(
         restore_state, monkeypatch, tmp_path):
-    _write(tmp_path, "schema_version: 1\nvariants: {}\n")
+    """A file that lists no variant is refused by the loader, so the start
+    stops with nothing held as it does with baselines held, and what was
+    installed stays."""
+    _write(tmp_path, GOOD)
+    asset_cm.set_baseline_registry(_Held(*GOOD_HELD))
     monkeypatch.setenv("CM_USAGE_METERS_DIR", str(tmp_path))
+    _main()._install_usage_meters()
+    before = asset_cm._usage_meters
+    _write(tmp_path, "schema_version: 1\nvariants: {}\n")
     for held in ((), GOOD_HELD):
-        asset_cm.set_usage_meters(None)
         asset_cm.set_baseline_registry(_Held(*held))
-        _main()._install_usage_meters()
-        assert asset_cm._usage_meters.variants() == ()
+        message = _refused_start(monkeypatch, tmp_path)
+        assert message == f"{FILE_NAME}: variants lists no variant"
+        assert asset_cm._usage_meters is before
 
 
 def test_a_named_folder_with_no_baselines_installed_stops_the_start(
         restore_state, monkeypatch, tmp_path):
     """Nothing is installed when the baselines were never loaded: "none
     held" is not taken from "not asked yet"."""
-    _write(tmp_path, "schema_version: 1\nvariants: {}\n")
+    _write(tmp_path, GOOD)
     monkeypatch.setenv("CM_USAGE_METERS_DIR", str(tmp_path))
     with pytest.raises(RuntimeError) as ei:
         _main()._install_usage_meters()
