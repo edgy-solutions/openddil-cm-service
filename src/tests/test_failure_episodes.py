@@ -880,6 +880,67 @@ def test_same_set_other_order_with_repeat_is_equal():
     assert json.loads(value)["condition_ref"]["windows"]["status"] == "copied"
 
 
+_NO_FURTHER = {"originator_nation": "ATL", "releasable_to": []}
+
+
+@pytest.mark.parametrize("src", [
+    {"originator_nation": "ATL", "releasable_to": None},
+    {"originator_nation": "ATL"},
+    {"originator_nation": "", "releasable_to": []},
+    {"originator_nation": None, "releasable_to": []},
+])
+def test_source_without_a_declared_release_list_equals_no_record(src):
+    # A record released to nobody further carries []. A source row whose
+    # release list was never declared is not that: nothing of it leaves.
+    cond = _mut_cond(source_label=src)
+    value = _build(_with_context(cond=cond), _NO_FURTHER)
+    _assert_clean(value)
+    obj = json.loads(value)
+    assert obj["releasable_to"] == []
+    assert obj["condition_ref"]["windows"] == _WITHHELD
+    usage = _mut_usage(source_labels=[dict(_NO_FURTHER), src])
+    meters = json.loads(_build(_with_context(usage=usage), _NO_FURTHER))[
+        "usage_at_open"]["meters"]
+    assert meters["count:rounds"] == _WITHHELD
+
+
+def test_source_declared_empty_equals_a_record_released_no_further():
+    cond = copy.deepcopy(STORED_CONDITION)
+    cond["windows"]["source_label"] = dict(_NO_FURTHER)
+    cond["latest"]["source_label"] = dict(_NO_FURTHER)
+    usage = _mut_usage(source_labels=[dict(_NO_FURTHER)])
+    usage["meters"]["count:moves"]["source_labels"] = [dict(_NO_FURTHER)]
+    obj = json.loads(_build(_with_context(cond=cond, usage=usage), _NO_FURTHER))
+    assert obj["condition_ref"]["windows"]["status"] == "copied"
+    assert obj["condition_ref"]["latest"]["status"] == "copied"
+    assert obj["usage_at_open"]["meters"]["count:rounds"]["status"] == "read"
+
+
+@pytest.mark.parametrize("rel", [5, True, "BDR", {"BDR": 1}, [1], ["BDR", 1],
+                                 [None], [["BDR"]]])
+def test_source_release_list_of_another_shape_is_withheld_not_raised(rel):
+    src = {"originator_nation": "ATL", "releasable_to": rel}
+    for record_rel in (["BDR"], ["1"], ["B", "D", "R"], ["None"], []):
+        labels = {"originator_nation": "ATL", "releasable_to": record_rel}
+        obj = json.loads(_build(_with_context(
+            cond=_mut_cond(source_label=src),
+            usage=_mut_usage(source_labels=[src])), labels))
+        assert obj["condition_ref"]["windows"] == _WITHHELD
+        assert obj["usage_at_open"]["meters"]["count:rounds"] == _WITHHELD
+        assert fe.withheld_parts(labels, _with_context(
+            cond=_mut_cond(source_label=src)))[0] == "condition_ref.windows"
+
+
+def test_record_release_list_holding_a_non_string_withholds_every_part():
+    labels = {"originator_nation": "ATL", "releasable_to": ["BDR", 7]}
+    src = {"originator_nation": "ATL", "releasable_to": ["7", "BDR"]}
+    cond = copy.deepcopy(STORED_CONDITION)
+    cond["windows"]["source_label"] = dict(src)
+    obj = json.loads(_build(_with_context(cond=cond), labels))
+    assert obj["condition_ref"]["windows"] == _WITHHELD
+    assert obj["condition_ref"]["latest"] == _WITHHELD
+
+
 def test_meter_one_label_differs_withholds_that_meter_only():
     other = {"originator_nation": "CCC", "releasable_to": ["BDR"]}
     usage = _mut_usage(source_labels=[dict(_LBL), other])

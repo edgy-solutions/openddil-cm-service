@@ -16,6 +16,7 @@ import dataclasses
 import inspect
 import json
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2156,11 +2157,16 @@ def test_observation_clock_is_not_on_the_wire(install_registry_and_publisher):
 class _OpenCtxConn:
     """Answers the six statements by text; records what was issued."""
 
-    def __init__(self, rows=None, error_on=None):
+    def __init__(self, rows=None, error_on=None, slow_on=None,
+                 close_error=None):
         from as_maintained import store_read as sr
         self.sr = sr
         self.rows = rows or {}
         self.error_on = error_on
+        self.slow_on = slow_on
+        self.close_error = close_error
+        self.close_timeout = None
+        self.terminated = False
         self.issued: list[tuple] = []
         self.tx_kwargs = None
         self.in_tx = False
@@ -2186,17 +2192,30 @@ class _OpenCtxConn:
             raise RuntimeError("boom")
         return self.rows.get(query)
 
+    async def _slow(self, query):
+        if self.slow_on == query:
+            await asyncio.sleep(30)
+
     async def fetchrow(self, query, *args):
+        await self._slow(query)
         return self._answer(query, args)
 
     async def fetchval(self, query, *args):
+        await self._slow(query)
         return self._answer(query, args)
 
     async def fetch(self, query, *args):
+        await self._slow(query)
         return self._answer(query, args) or []
 
-    async def close(self):
+    async def close(self, timeout=None):
+        self.close_timeout = timeout
+        if self.close_error is not None:
+            raise self.close_error
         self.closed = True
+
+    def terminate(self):
+        self.terminated = True
 
 
 _UTC = timezone.utc
@@ -2265,8 +2284,9 @@ def test_open_context_statements_transaction_and_decoding(monkeypatch):
         "last_sample_at": "2023-01-02T00:00:00.000000+00:00",
         "posture_status": "emplaced", "posture_since": None,
         "power_state": "on", "health_state": "ok"}
+    # NULL label columns stay null: never the empty list.
     assert result["latest"]["source_label"] == {
-        "originator_nation": None, "releasable_to": []}
+        "originator_nation": None, "releasable_to": None}
     assert result["meters"]["count:rounds"] == {
         "status": "read", "value": 12, "source_labels": [], "more_labels": False}
 
@@ -2307,6 +2327,49 @@ def test_open_context_label_rows(monkeypatch):
     assert result["meters"]["count:rounds"]["source_labels"] == [
         {"originator_nation": "ATL", "releasable_to": ["A", "B"]}]
     assert result["meters"]["count:rounds"]["more_labels"] is False
+
+
+def test_open_context_null_release_list_is_not_the_empty_list(monkeypatch):
+    from as_maintained import store_read as sr
+    rows = [_lbl_row("ATL", None), _lbl_row("ATL", []), _lbl_row("ATL", [None]),
+            _lbl_row(None, None), _lbl_row("ATL", ["B", "A"])]
+    conn = _OpenCtxConn(_open_ctx_rows(**{
+        sr.SQL_WINDOWS: dict(_WIN_ROW, releasable_to=None),
+        sr.SQL_LATEST: dict(_LAT_ROW, originator_nation="ATL", releasable_to=[]),
+        sr.SQL_ROUNDS_LABELS: rows}))
+    result, _ = _read_open(monkeypatch, conn)
+    assert result["windows"]["source_label"] == {
+        "originator_nation": "ATL", "releasable_to": None}
+    assert result["latest"]["source_label"] == {
+        "originator_nation": "ATL", "releasable_to": []}
+    # A declared empty list and an undeclared one stay two labels; the
+    # undeclared rows (NULL, or an array holding NULL) are one.
+    assert result["meters"]["count:rounds"]["source_labels"] == [
+        {"originator_nation": None, "releasable_to": None},
+        {"originator_nation": "ATL", "releasable_to": []},
+        {"originator_nation": "ATL", "releasable_to": ["A", "B"]},
+        {"originator_nation": "ATL", "releasable_to": None}]
+    assert result["meters"]["count:rounds"]["more_labels"] is False
+
+
+def test_open_context_whole_read_is_bounded(monkeypatch):
+    from as_maintained import store_read as sr
+    assert sr.OPEN_CONTEXT_BUDGET_SECONDS == 10
+    monkeypatch.setattr(sr, "OPEN_CONTEXT_BUDGET_SECONDS", 0.05)
+    for q in (sr.SQL_WINDOWS, sr.SQL_MOVES_LABELS):
+        conn = _OpenCtxConn(_open_ctx_rows(), slow_on=q)
+        started = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            _read_open(monkeypatch, conn)
+        assert time.monotonic() - started < 5
+        assert conn.closed and conn.close_timeout == 2
+
+
+def test_open_context_close_that_fails_drops_the_connection(monkeypatch):
+    conn = _OpenCtxConn(_open_ctx_rows(), close_error=RuntimeError("stuck"))
+    result, _ = _read_open(monkeypatch, conn)
+    assert result["windows"]["status"] == "copied"
+    assert conn.terminated and conn.close_timeout == 2
 
 
 def test_open_context_error_from_any_statement_propagates_and_closes(monkeypatch):

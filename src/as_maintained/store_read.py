@@ -17,6 +17,7 @@ is found here and a fault opens a new episode, as intended.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -114,6 +115,10 @@ async def read_declared_baseline(dsn: str | None, asset_id: str) -> str | None:
 
 MAX_COPIED_PART_CHARS = 65536
 _MAX_LABELS = 4
+# The whole read (connect, six statements) gets this long; closing gets a
+# little more. An episode's open waits no longer than the two together.
+OPEN_CONTEXT_BUDGET_SECONDS = 10
+_CLOSE_SECONDS = 2
 
 SQL_WINDOWS = (
     "SELECT fluid_trends, consumable_trends, component_wear_trends, "
@@ -148,9 +153,17 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _label(nation, releasable) -> dict:
+    """A source row's label columns as stored beside what was read.
+
+    A NULL releasable_to stays None and is never read as the empty list: an
+    empty list is a declaration (released to nobody further) and NULL is the
+    absence of one. A list holding anything but strings is kept as None too.
+    """
+    declared = (isinstance(releasable, list)
+                and all(isinstance(x, str) for x in releasable))
     return {
         "originator_nation": nation if isinstance(nation, str) else None,
-        "releasable_to": sorted({str(x) for x in (releasable or [])}),
+        "releasable_to": sorted(set(releasable)) if declared else None,
     }
 
 
@@ -182,9 +195,12 @@ async def _meter(conn, count_sql: str, label_sql: str, asset_id: str, as_of) -> 
     labels = {}
     for r in rows:
         lbl = _label(r["originator_nation"], r["releasable_to"])
-        labels[(lbl["originator_nation"], tuple(lbl["releasable_to"]))] = lbl
+        rel = lbl["releasable_to"]
+        labels[(lbl["originator_nation"],
+                None if rel is None else tuple(rel))] = lbl
     ordered = [labels[k] for k in sorted(
-        labels, key=lambda k: (k[0] or "", list(k[1])))]
+        labels, key=lambda k: (k[0] or "", k[0] is None,
+                               k[1] is None, list(k[1] or ())))]
     return {
         "status": "read",
         "value": int(value or 0),
@@ -200,8 +216,16 @@ async def read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> di
     "count:moves": m}} where a part is copied, no_row or too_large and a
     meter is read. All six statements run in one read-only repeatable-read
     transaction. Errors propagate (connect, timeout, SQL, a JSON column that
-    does not parse): the caller turns them into a not-read marker.
+    does not parse): the caller turns them into a not-read marker. The whole
+    read is bounded by OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a
+    timeout like any other error.
     """
+    return await asyncio.wait_for(
+        _read_open_context(dsn, asset_id, as_of_ns),
+        timeout=OPEN_CONTEXT_BUDGET_SECONDS)
+
+
+async def _read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
     as_of = _EPOCH + timedelta(microseconds=as_of_ns // 1000)
     conn = await asyncpg.connect(
         dsn, server_settings={"default_transaction_read_only": "on"},
@@ -237,6 +261,11 @@ async def read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> di
                     "health_state": lrow["health_state"],
                 }, lrow)
     finally:
-        await conn.close()
+        # Bounded: a connection whose statement was cut short is dropped, not
+        # waited on.
+        try:
+            await conn.close(timeout=_CLOSE_SECONDS)
+        except Exception:
+            conn.terminate()
     return {"windows": windows, "latest": latest,
             "meters": {"count:rounds": rounds, "count:moves": moves}}

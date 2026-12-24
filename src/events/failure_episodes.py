@@ -43,16 +43,24 @@ def has_tier(tier) -> bool:
 _METERS = ("count:rounds", "count:moves")
 
 
-def _norm_label(nation, releasable) -> tuple:
-    return (nation if isinstance(nation, str) else None,
-            tuple(sorted({str(x) for x in (releasable or [])})))
+def _norm_label(nation, releasable) -> tuple | None:
+    """A label as a comparable key, or None when it is not a full
+    declaration: the nation must be a non-empty string and releasable_to a
+    list of strings. A missing or null releasable_to is not the empty list,
+    so a source row that never declared one equals no record."""
+    if not isinstance(nation, str) or not nation:
+        return None
+    if not isinstance(releasable, list) or not all(
+            isinstance(x, str) for x in releasable):
+        return None
+    return (nation, frozenset(releasable))
 
 
 def _labels_equal(source_labels, more, nation, releasable) -> bool:
     if more:
         return False
     want = _norm_label(nation, releasable)
-    if not want[0]:
+    if want is None:
         return False
     for src in source_labels:
         if not isinstance(src, dict):
