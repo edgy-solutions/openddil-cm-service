@@ -1080,7 +1080,14 @@ def no_history_by_default(monkeypatch):
 
 
 @pytest.fixture
-def store_dsn():
+def store_dsn(monkeypatch):
+    async def no_open_read(dsn, asset_id, as_of_ns):
+        # The fake DSN names no real host. A test that opens an episode with
+        # the store on gets a refusal here, which the service records as not
+        # read, and never a driver call or a name lookup.
+        raise OSError("no store in this test")
+
+    monkeypatch.setattr(asset_cm, "read_open_context", no_open_read)
     asset_cm.set_store_dsn(_FAKE_DSN)
     yield
     asset_cm.set_store_dsn(None)
