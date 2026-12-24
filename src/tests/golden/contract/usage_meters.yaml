@@ -1,45 +1,54 @@
 # =============================================================================
 # Usage meters: the usage counts each platform variant declares (ADR-0051 §3)
 # =============================================================================
-# STATUS: PROVISIONAL. Nothing reads this file yet.
+# STATUS: PROVISIONAL. Nothing in this repository reads this file. Its rules
+# are held by tests/test_usage_meters.py.
 #
-# Each entry below is the two meters that are read for every asset today,
-# declared for each variant that has a baseline in baselines/. A service that
-# starts reading this file therefore records what it recorded without it.
+# Each entry below declares the two meters ADR-0051 §3 marks as existing
+# today, for each variant that has a baseline in baselines/. A reader that
+# read those two for every asset before this file existed therefore reads the
+# same two with it.
 #
 # Which meter a variant wears by is the project owner's to say, and it is not
 # said here. An entry is not a claim that the variant fires rounds, or that
 # moves wear it.
 #
-# WHAT A METER IS
+# WHAT A METER IS (ADR-0051 §3)
 #   A failure rate needs a denominator, and the right one depends on the
-#   variant (ADR-0051 §3). A meter is a count or a duration per asset. A
-#   failure episode stores the value of each meter its variant declares, once
-#   when the episode opens and once when it closes. A rate is computed when it
-#   is read, from those stored values, and is never stored itself.
+#   variant. A meter is a count or a duration per asset. A failure episode
+#   stores the value of each meter its variant declares, once when the
+#   episode opens and once when it closes. A rate is computed when it is
+#   read, from those stored values, and is never stored itself.
 #
 # METER KINDS
-#   The set is closed. Adding a kind is an amendment to ADR-0051, never a
-#   local extension.
+#   The three kinds below are the rows of the table in ADR-0051 §3. This
+#   file's own rule, which the decision record does not state: a kind that
+#   is not listed below is refused, so a kind is added to this list before
+#   any entry declares it.
 #
 #   count:rounds       Rounds launched by the asset.
-#   count:moves        Times the asset's posture changed to moving. Today this
-#                      is counted from rows that a tier keeps for a fixed
-#                      time, so the value covers that time and not the
-#                      asset's life.
-#   duration:emitting  Time the asset spent emitting. Nothing accumulates this
-#                      yet (ADR-0051 §3), so no variant declares it here.
+#   count:moves        Times the asset's posture changed to moving. This file
+#                      does not say what span of time a stored value covers;
+#                      that is for the reader that counts it to state.
+#   duration:emitting  Time the asset spent emitting. ADR-0051 §3 marks it
+#                      as needing an accumulator, so no variant declares it
+#                      here.
 #
 # RULES FOR A READER
+#   These are rules, not a description of a reader. No reader is in this
+#   repository.
 #   - It reads only the meters its variant declares.
-#   - A variant that is not listed, or that lists no meter, has no declared
-#     meter. The episode says `not_declared`. It never carries a zero for a
-#     meter that was not declared.
-#   - A declared kind the reader cannot read is recorded as not read, with
-#     the reason. It is never recorded as zero.
+#   - A variant listed here with no meter is marked `not_declared`.
+#   - A variant the reader does not find here is marked `not_read`. That is
+#     not a declaration: nothing was declared about the variant.
+#   - A declared kind the reader cannot read is marked `not_read`, with the
+#     reason.
+#   - None of these is a zero. A record never carries a zero for a meter that
+#     was not read, and a meter that is missing from a record is not a zero.
 #   - It takes the whole file or none of it. A key it does not know, a kind
-#     that is not listed above, a kind listed twice or a repeated key is a
-#     reason to refuse the file, not to skip the entry.
+#     that is not listed above, a kind listed twice, a repeated key, or a
+#     value of the wrong shape is a reason to refuse the file, not to skip
+#     the entry. A file that lists no variant is refused as well.
 #
 # ONE FILE, NO MERGE
 #   A deployment that declares its own variants supplies its own copy of this

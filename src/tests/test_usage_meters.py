@@ -185,7 +185,7 @@ def test_unreadable_file(tmp_path):
 
 CONTRACT_COPY = Path(__file__).resolve().parent / "golden" / "contract"
 CONTRACT_COPY_SHA256 = (
-    "91aea62e052a19af8c3a03e7483e9f036ec55da544a5dde191932b6389d92123")
+    "297db6bbad25ba32102b851206169cd1f19029b71dd995965175006b44981620")
 REAL_BASELINES_DIR = (
     Path(__file__).resolve().parents[3] / "openddil-contracts" / "baselines")
 
