@@ -1088,6 +1088,7 @@ def store_dsn(monkeypatch):
         raise OSError("no store in this test")
 
     monkeypatch.setattr(asset_cm, "read_open_context", no_open_read)
+    monkeypatch.setattr(asset_cm, "read_usage", no_open_read)   # the close read
     asset_cm.set_store_dsn(_FAKE_DSN)
     yield
     asset_cm.set_store_dsn(None)

@@ -9,8 +9,9 @@ A record may carry three optional keys, condition_ref, usage_at_open and
 usage_at_close: the asset's condition and usage frozen when the episode opened
 (ADR-0051 section 2), and the usage read when it closed (section 3, under the
 same label rule). They appear only when the episode has them, so a record for
-an episode with nothing frozen is unchanged. A copied value leaves only when its source
-label equals the record's label; otherwise that part is a withheld marker.
+an episode with nothing frozen or read is unchanged. A copied value leaves
+only when its source label equals the record's label; otherwise that part is
+a withheld marker.
 The comparison is exact: no case folding, no trimming, and the release
 lists must hold the same entries (order and repeats aside). That a source
 row was too large to copy is told under the same rule, since it is read
@@ -147,7 +148,8 @@ def wire_condition(cond, nation, releasable) -> dict:
 
 
 def wire_usage(usage, nation, releasable) -> dict:
-    """The wire form of a stored usage_at_open or usage_at_close. Pure; never raises."""
+    """The wire form of a stored usage_at_open or usage_at_close. Pure; never
+    raises."""
     usage = usage if isinstance(usage, dict) else {}
     meters = usage.get("meters") if isinstance(usage.get("meters"), dict) else {}
     return {"read_at_ns": _wire_ns(usage.get("read_at_ns")),
@@ -193,9 +195,9 @@ def build_record(
     non-empty string) is refused as no_tier; a record is never the hub's for
     lack of one.
     episode: a ClosedEpisodeRecord as a dict (the stored form). Its optional
-    condition_ref, usage_at_open and usage_at_close, when not None, are added as keys in their
-    wire form (wire_condition, wire_usage); a malformed stored value becomes a
-    malformed marker, never a raise.
+    condition_ref, usage_at_open and usage_at_close, when not None, are added
+    as keys in their wire form (wire_condition, wire_usage); a malformed
+    stored value becomes a malformed marker, never a raise.
     """
     ep = episode or {}
     tier = tier or {}

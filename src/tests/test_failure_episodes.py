@@ -1315,7 +1315,14 @@ def store(monkeypatch):
             raise box["error"]
         return copy.deepcopy(box["result"])
 
+    async def no_close_read(dsn, asset_id, as_of_ns):
+        # These tests are about the open. The close read gets a refusal
+        # here, so no test in this file reaches a real driver or a name
+        # lookup; test_asset_cm.py covers the close read with its own fake.
+        raise OSError("no store in this test")
+
     monkeypatch.setattr(asset_cm, "read_open_context", fake)
+    monkeypatch.setattr(asset_cm, "read_usage", no_close_read)
     yield calls, box
     asset_cm.set_store_dsn(None)
 
