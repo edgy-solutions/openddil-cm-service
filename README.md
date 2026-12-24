@@ -41,6 +41,8 @@ openddil-cm-service/
 | `recheck_compliance()` | Self-scheduled via `ctx.object_send(send_delay=...)` | Re-run analyzer; transition to STALE if telemetry stopped; fire overdue-mod alerts |
 | `decommission(reason)` | Operator-invoked | Set `LIFECYCLE_DECOMMISSIONED`; stop scheduling rechecks |
 
+The gauge `cm_input_last_handled_timestamp_seconds{handler,edge}` holds the Unix time at which `observe` or `apply_cm_event` last returned normally for a message from that edge, dropped messages included. Each handler is subscribed once per edge cluster, so the `edge` label tells a live edge from a stalled one. For `observe` the edge is the one named in the message's provenance. A CM event names no edge, so `apply_cm_event` is labelled `unknown`; the record's stored edge is where the asset's last telemetry came from, not this message. The label is `unknown` when the edge is absent or malformed, and `other` for a new edge once 64 distinct edges have been seen. The cap keeps the first 64 edges met since the process started and never lets one go; a restart empties it. Each malformed or over-cap fold counts in `cm_input_edge_label_folded_total{reason}` (`bad_shape`, `over_cap`), so an edge hidden in `unknown` or `other` can still be seen; a missing edge hides nothing and is not counted. The gauge is set after the handler body returns, so a raising invocation does not move it. A series is absent until its first message from that edge, and a restart clears every series (absent, not 0) until the next message. A reader can tell "never since start" (series absent) from "long ago" (an old value), and can compare with `process_start_time_seconds`.
+
 ## Lifecycle states
 
 ```

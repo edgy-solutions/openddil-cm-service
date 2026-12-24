@@ -74,6 +74,7 @@ from discrepancy.analyzer import (
     initialize_from_baseline,
     overall_status,
 )
+from metrics import cm_input_last_handled_timestamp_seconds, input_edge_label
 from metrics import cm_removal_unknown_asset_dropped_total
 
 logger = logging.getLogger("cm_service.asset_cm")
@@ -159,9 +160,17 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
     `[500] Unable to parse an input argument. 'utf-8' codec can't decode...`.
     BytesSerde is a pass-through.
     """
+    edge = await _observe_body(ctx, event)
+    cm_input_last_handled_timestamp_seconds.labels(
+        handler="observe", edge=input_edge_label(edge)
+    ).set_to_current_time()
+
+
+async def _observe_body(ctx: restate.ObjectContext, event: bytes) -> str:
     asset_id = ctx.key()
     now_ns = await _now_ns(ctx)
     event = _decode_silver_event(event)
+    edge_id, region_id = _extract_origin(event)
 
     if _is_removal(event) and await ctx.get(_KEY_AM_STATE, type_hint=dict) is None:
         # The ingress kind gate passes every Remove Entity by PDU type
@@ -179,18 +188,17 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
             "Dropping Remove Entity for asset %s: no existing AssetCM state",
             asset_id,
         )
-        return
+        return edge_id
 
     record = await _load_or_init(ctx, asset_id, event, now_ns)
     if record is None:
         # _load_or_init logged and produced an UNREGISTERED record; nothing
         # more to do.
-        return
+        return edge_id
 
     # Phase 6b §A: refresh origin-node provenance from the inbound event so
     # subsequent emissions from recheck_compliance / decommission inherit
     # the latest edge attribution.
-    edge_id, region_id = _extract_origin(event)
     if edge_id:
         record.edge_id = edge_id
     if region_id:
@@ -216,6 +224,7 @@ async def observe(ctx: restate.ObjectContext, event: bytes) -> None:
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
     await _schedule_next_recheck(ctx, record, now_ns)
+    return edge_id
 
 
 @asset_cm.handler(
@@ -231,6 +240,13 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
     SHOULD encode as protobuf). We decode locally to a dict so the downstream
     `_apply_event_to_record` logic stays JSON-shape friendly.
     """
+    edge = await _apply_cm_event_body(ctx, event)
+    cm_input_last_handled_timestamp_seconds.labels(
+        handler="apply_cm_event", edge=input_edge_label(edge)
+    ).set_to_current_time()
+
+
+async def _apply_cm_event_body(ctx: restate.ObjectContext, event: bytes) -> str:
     asset_id = ctx.key()
     now_ns = await _now_ns(ctx)
     event = _decode_cm_event(event)
@@ -242,12 +258,12 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
         # CM events are still dropped and logged, and the cm-events topic
         # retains them for 30 days so an operator can replay.
         if await _withhold_fault_before_telemetry(ctx, asset_id, event, now_ns):
-            return
+            return ""
         logger.warning(
             "Dropping CM event for unknown asset %s: %s",
             asset_id, event.get("eventId") or event.get("event_id"),
         )
-        return
+        return ""
 
     record = _dict_to_record(stored)
     closed_before = len(record.closed_episodes)
@@ -261,6 +277,10 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
     for closed in record.closed_episodes[closed_before:]:
         await _emit_failure_episode(ctx, record, closed)
     await _schedule_next_recheck(ctx, record, now_ns)
+    # A CmEvent carries no edge. The record's stored edge names the source of
+    # the asset's last telemetry, not of this message, so the gauge is
+    # labelled "unknown" rather than credit that edge with this message.
+    return ""
 
 
 @asset_cm.handler("recheck_compliance")
