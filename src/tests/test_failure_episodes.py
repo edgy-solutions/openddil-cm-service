@@ -1630,6 +1630,101 @@ def test_emitting_declared_has_no_reader(declared, published):
         assert meters["duration:emitting"] == _NR_NO_READER
 
 
+_ND_REASONS = ("none_listed", "variant_not_listed", "variant_unknown")
+
+
+def _nd_counts():
+    return {(at, r): _counter_value(at, r)
+            for at in ("open", "close") for r in _ND_REASONS}
+
+
+def test_only_emitting_declared_reads_no_meter_and_is_not_not_declared(
+        declared, published):
+    """A variant that declares only a kind nothing here reads has declared
+    something: the meter is there, marked no_reader, and the episode is not
+    counted or marked as not declared."""
+    ctx = _store_ctx()
+    _declare(ctx, ("duration:emitting",))
+    before = _nd_counts()
+    closed = _open_close(ctx)
+    assert declared["open"] == [()]        # the condition is still read
+    assert declared["close"] == []         # nothing to read at close
+    for stored in (closed["usage_at_open"], closed["usage_at_close"]):
+        assert stored["meters"] == {"duration:emitting": _NR_NO_READER}
+        assert "status" not in stored
+    for key in ("usage_at_open", "usage_at_close"):
+        wire = _emitted_usage(published, key)
+        assert wire["meters"] == {"duration:emitting": _NR_NO_READER}
+        assert "status" not in wire
+    assert _nd_counts() == before
+
+
+def test_nothing_declared_warns_once_at_each_end_with_the_reason(
+        declared, caplog):
+    import logging
+    ctx = _store_ctx()
+    _declare(ctx, ())
+    with caplog.at_level(logging.WARNING, logger="cm_service.asset_cm"):
+        _open_close(ctx)
+    lines = [r.getMessage() for r in caplog.records
+             if r.name == "cm_service.asset_cm"
+             and r.getMessage().startswith("episode_usage_not_declared")]
+    assert lines == [
+        f"episode_usage_not_declared asset_id={ASSET} at=open "
+        "reason=none_listed",
+        f"episode_usage_not_declared asset_id={ASSET} at=close "
+        "reason=none_listed"]
+    assert all(r.levelno == logging.WARNING for r in caplog.records
+               if r.getMessage().startswith("episode_usage_not_declared"))
+
+
+def test_declared_kinds_do_not_warn(declared, caplog):
+    import logging
+    ctx = _store_ctx()
+    _declare(ctx, ("count:rounds", "duration:emitting"))
+    with caplog.at_level(logging.WARNING, logger="cm_service.asset_cm"):
+        _open_close(ctx)
+    assert not [r for r in caplog.records
+                if r.getMessage().startswith("episode_usage_not_declared")]
+
+
+@pytest.mark.parametrize("at_close, want", [
+    (("count:moves",), ("count:moves",)),
+    ((), None),
+    ("removed", ("count:rounds", "count:moves")),
+])
+def test_each_reading_uses_the_declarations_in_force_when_it_is_taken(
+        declared, published, at_close, want):
+    """The set is read when each step runs, not frozen at open: an episode
+    open across a change carries two readings of different kinds."""
+    ctx = _store_ctx()
+    _declare(ctx, ("count:rounds",))
+    _open(ctx)
+    if at_close == "removed":
+        asset_cm.set_usage_meters(None)
+    else:
+        _declare(ctx, at_close)
+    ctx._now_ns += 60 * 10**9
+    _close(ctx)
+    closed = _closed(ctx)
+    assert declared["open"] == [("count:rounds",)]
+    assert list(closed["usage_at_open"]["meters"]) == ["count:rounds"]
+    assert "status" not in closed["usage_at_open"]
+    wire = _emitted_usage(published, "usage_at_close")
+    if want is None:
+        assert declared["close"] == []
+        assert closed["usage_at_close"]["meters"] == {}
+        assert closed["usage_at_close"]["status"] == "not_declared"
+        assert wire["meters"] == {} and wire["status"] == "not_declared"
+    else:
+        assert declared["close"] == [want]
+        assert list(closed["usage_at_close"]["meters"]) == list(want)
+        assert "status" not in closed["usage_at_close"]
+        assert sorted(wire["meters"]) == sorted(want)   # sorted on the wire
+    assert list(_emitted_usage(published, "usage_at_open")["meters"]) == [
+        "count:rounds"]
+
+
 def test_store_error_marks_only_the_declared_kind(declared):
     declared["error"] = RuntimeError("boom")
     ctx = _store_ctx()
