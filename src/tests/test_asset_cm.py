@@ -2500,6 +2500,35 @@ def test_resolve_with_recorded_at_reads_as_of_that_time(close_store):
     assert closed["usage_at_close"]["read_at_ns"] == ctx._now_ns
 
 
+def test_close_recorded_before_the_open_is_read_as_of_the_recorded_time(
+        close_store, install_registry_and_publisher):
+    # A close event may carry a recorded time earlier than the episode's
+    # open. Nothing compares the two times: the meters are read as of the
+    # recorded time, and the record goes out with a close reading that is as
+    # of a time before its open reading.
+    calls, _ = close_store
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    opened_ns = ctx._now_ns
+    ctx._now_ns += 60 * 10**9
+    _resolve(ctx, recordedAt="2023-11-14T22:15:00Z")
+    as_of = 1_700_000_100_000_000_000
+    assert as_of < opened_ns
+    assert calls == [(_CLOSE_DSN, "asset-c-1", as_of)]
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["detected_at_ns"] == opened_ns
+    assert closed["cleared_at_ns"] == as_of
+    assert closed["usage_at_open"]["as_of_ns"] == opened_ns
+    assert closed["usage_at_close"]["as_of_ns"] == as_of
+    assert closed["usage_at_close"]["meters"] == _CLOSE_RESULT["meters"]
+    (rec,) = _episodes(install_registry_and_publisher)
+    wire = json.loads(rec[2])
+    assert wire["usage_at_open"]["as_of_ns"] == opened_ns
+    assert wire["usage_at_close"]["as_of_ns"] == as_of
+    assert wire["usage_at_close"]["meters"]["count:rounds"] == {
+        "status": "read", "value": 52}
+
+
 def test_no_store_never_reads_usage_at_close(
         close_store, install_registry_and_publisher):
     calls, _ = close_store
