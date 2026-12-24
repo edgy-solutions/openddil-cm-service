@@ -153,3 +153,65 @@ def test_the_live_recheck_clears_and_schedules_its_successor():
     asyncio.run(recheck_compliance(ctx, send["arg"]))
     assert len(_rechecks(ctx)) == 2
     assert ctx._state[asset_cm._KEY_NEXT_RECHECK] > ctx._now_ns
+
+
+def test_an_older_recheck_firing_late_with_the_stored_time_past_runs_as_live():
+    # A recheck stored under another time fires after the stored time has
+    # passed. Its fire time differs from the stored one, but the stored one is
+    # no longer pending, so this recheck is the live one: it clears the stored
+    # time and schedules the successor.
+    ctx = StubCtx(key=KEY, now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    (send,) = _rechecks(ctx)
+    stored = send["arg"][asset_cm._ARG_FIRE_NS]
+    # A later observe moves the staleness check on, so the recheck that runs
+    # below still has a successor to schedule.
+    ctx._now_ns = stored - W_NS // 2
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    assert len(_rechecks(ctx)) == 1  # the stored one is still pending
+    # Ten seconds past the stored time.
+    ctx._now_ns = stored + 10 * 1_000_000_000
+    older = stored - 1_000_000_000
+    asyncio.run(recheck_compliance(ctx, {asset_cm._ARG_FIRE_NS: older}))
+    assert len(_rechecks(ctx)) == 2
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] > ctx._now_ns
+    assert _rechecks(ctx)[-1]["arg"] == {
+        asset_cm._ARG_FIRE_NS: ctx._state[asset_cm._KEY_NEXT_RECHECK]}
+
+
+def test_an_earlier_schedule_replaces_a_pending_later_one_and_one_chain_goes_on(
+        monkeypatch):
+    # The first observe stores a recheck at the end of the staleness window.
+    # A second observe, with a shorter window, wants one earlier: it is sent
+    # and becomes the stored one. Fired in order, the earlier recheck is live
+    # and schedules its successor; the later one then finds itself replaced
+    # and schedules nothing, so one chain goes on.
+    window_s = asset_cm.STALENESS_WINDOW_S
+    short_s = asset_cm.RECHECK_MIN_DELAY_S + 60
+    assert short_s < window_s
+    ctx = StubCtx(key=KEY, now_ns=_now_ns())
+    start = ctx._now_ns
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    (later,) = _rechecks(ctx)
+    later_ns = later["arg"][asset_cm._ARG_FIRE_NS]
+
+    ctx._now_ns = start + 1_000_000_000
+    monkeypatch.setattr(asset_cm, "STALENESS_WINDOW_S", short_s)
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    monkeypatch.setattr(asset_cm, "STALENESS_WINDOW_S", window_s)
+    assert len(_rechecks(ctx)) == 2
+    earlier = _rechecks(ctx)[-1]
+    earlier_ns = earlier["arg"][asset_cm._ARG_FIRE_NS]
+    assert ctx._now_ns < earlier_ns < later_ns
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] == earlier_ns
+
+    ctx._now_ns = earlier_ns
+    asyncio.run(recheck_compliance(ctx, earlier["arg"]))
+    assert len(_rechecks(ctx)) == 3
+    successor_ns = ctx._state[asset_cm._KEY_NEXT_RECHECK]
+    assert successor_ns > later_ns
+
+    ctx._now_ns = later_ns
+    asyncio.run(recheck_compliance(ctx, later["arg"]))
+    assert len(_rechecks(ctx)) == 3
+    assert ctx._state[asset_cm._KEY_NEXT_RECHECK] == successor_ns
