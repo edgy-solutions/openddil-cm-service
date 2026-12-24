@@ -2149,3 +2149,180 @@ def test_observation_clock_is_not_on_the_wire(install_registry_and_publisher):
     assert payloads
     assert all("last_observed_at_ns" not in p for p in payloads)
     assert "last_observed_at_ns" in ctx._state["am_state"]
+
+
+# store_read.read_open_context, against a fake connection.
+
+class _OpenCtxConn:
+    """Answers the six statements by text; records what was issued."""
+
+    def __init__(self, rows=None, error_on=None):
+        from as_maintained import store_read as sr
+        self.sr = sr
+        self.rows = rows or {}
+        self.error_on = error_on
+        self.issued: list[tuple] = []
+        self.tx_kwargs = None
+        self.in_tx = False
+        self.closed = False
+
+    def transaction(self, **kw):
+        conn = self
+        conn.tx_kwargs = kw
+
+        class _Tx:
+            async def __aenter__(self_inner):
+                conn.in_tx = True
+
+            async def __aexit__(self_inner, *exc):
+                conn.in_tx = False
+                return False
+        return _Tx()
+
+    def _answer(self, query, args):
+        assert self.in_tx
+        self.issued.append((query, args))
+        if self.error_on == query:
+            raise RuntimeError("boom")
+        return self.rows.get(query)
+
+    async def fetchrow(self, query, *args):
+        return self._answer(query, args)
+
+    async def fetchval(self, query, *args):
+        return self._answer(query, args)
+
+    async def fetch(self, query, *args):
+        return self._answer(query, args) or []
+
+    async def close(self):
+        self.closed = True
+
+
+_UTC = timezone.utc
+_WIN_ROW = {
+    "fluid_trends": '{"h": 1}', "consumable_trends": b"{}",
+    "component_wear_trends": None, "window_duration_seconds": 300,
+    "computed_at": datetime(2023, 11, 14, 22, 14, 30, 500, tzinfo=_UTC),
+    "originator_nation": "ATL", "releasable_to": ["B", "A", "B"],
+}
+_LAT_ROW = {
+    "posture_status": "emplaced", "posture_since": None, "power_state": "on",
+    "health_state": "ok", "last_sample_at": datetime(2023, 1, 2, tzinfo=_UTC),
+    "originator_nation": None, "releasable_to": None,
+}
+
+
+def _open_ctx_rows(**over):
+    from as_maintained import store_read as sr
+    rows = {sr.SQL_WINDOWS: _WIN_ROW, sr.SQL_LATEST: _LAT_ROW,
+            sr.SQL_ROUNDS: 12, sr.SQL_MOVES: 3,
+            sr.SQL_ROUNDS_LABELS: [], sr.SQL_MOVES_LABELS: []}
+    rows.update(over)
+    return rows
+
+
+def _read_open(monkeypatch, conn, as_of_ns=1_700_000_100_123_456_789):
+    from as_maintained import store_read
+    seen = {}
+
+    async def fake_connect(dsn, **kw):
+        seen.update(kw)
+        return conn
+
+    monkeypatch.setattr(store_read.asyncpg, "connect", fake_connect)
+    return asyncio.run(
+        store_read.read_open_context(_FAKE_DSN, "a1", as_of_ns)), seen
+
+
+def _lbl_row(nation, releasable):
+    return {"originator_nation": nation, "releasable_to": releasable}
+
+
+def test_open_context_statements_transaction_and_decoding(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result, seen = _read_open(monkeypatch, conn)
+    assert seen["timeout"] == 5 and seen["command_timeout"] == 5
+    assert seen["server_settings"] == {"default_transaction_read_only": "on"}
+    assert conn.tx_kwargs == {"isolation": "repeatable_read", "readonly": True}
+    assert conn.closed
+    as_of = datetime(2023, 11, 14, 22, 15, 0, 123456, tzinfo=_UTC)
+    assert [q for q, _ in conn.issued][:2] == [sr.SQL_WINDOWS, sr.SQL_LATEST]
+    assert sorted(q for q, _ in conn.issued) == sorted([
+        sr.SQL_WINDOWS, sr.SQL_LATEST, sr.SQL_ROUNDS, sr.SQL_ROUNDS_LABELS,
+        sr.SQL_MOVES, sr.SQL_MOVES_LABELS])
+    for q, args in conn.issued:
+        assert args == (("a1",) if q in (sr.SQL_WINDOWS, sr.SQL_LATEST)
+                        else ("a1", as_of))
+    assert result["windows"] == {
+        "status": "copied",
+        "source_label": {"originator_nation": "ATL", "releasable_to": ["A", "B"]},
+        "values": {"computed_at": "2023-11-14T22:14:30.000500+00:00",
+                   "window_duration_seconds": 300, "fluid_trends": {"h": 1},
+                   "consumable_trends": {}, "component_wear_trends": None}}
+    assert result["latest"]["values"] == {
+        "last_sample_at": "2023-01-02T00:00:00.000000+00:00",
+        "posture_status": "emplaced", "posture_since": None,
+        "power_state": "on", "health_state": "ok"}
+    assert result["latest"]["source_label"] == {
+        "originator_nation": None, "releasable_to": []}
+    assert result["meters"]["count:rounds"] == {
+        "status": "read", "value": 12, "source_labels": [], "more_labels": False}
+
+
+def test_open_context_no_row(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows(**{sr.SQL_WINDOWS: None, sr.SQL_LATEST: None}))
+    result, _ = _read_open(monkeypatch, conn)
+    assert result["windows"] == {"status": "no_row"}
+    assert result["latest"] == {"status": "no_row"}
+
+
+def test_open_context_too_large(monkeypatch):
+    from as_maintained import store_read as sr
+    big = dict(_WIN_ROW, fluid_trends=json.dumps({"x": "y" * sr.MAX_COPIED_PART_CHARS}))
+    conn = _OpenCtxConn(_open_ctx_rows(**{sr.SQL_WINDOWS: big}))
+    result, _ = _read_open(monkeypatch, conn)
+    assert result["windows"] == {"status": "not_read", "reason": "too_large"}
+    assert result["latest"]["status"] == "copied"
+
+
+def test_open_context_label_rows(monkeypatch):
+    from as_maintained import store_read as sr
+    nine = [_lbl_row("N%d" % i, []) for i in range(9)]
+    five = [_lbl_row("N%d" % i, ["Z"]) for i in range(5)]
+    collapse = [_lbl_row("ATL", ["B", "A"]), _lbl_row("ATL", ["A", "B"])]
+    conn = _OpenCtxConn(_open_ctx_rows(**{
+        sr.SQL_ROUNDS_LABELS: nine, sr.SQL_MOVES_LABELS: five}))
+    result, _ = _read_open(monkeypatch, conn)
+    assert result["meters"]["count:rounds"]["more_labels"] is True
+    assert len(result["meters"]["count:rounds"]["source_labels"]) == 4
+    moves = result["meters"]["count:moves"]
+    assert moves["more_labels"] is True
+    assert [l["originator_nation"] for l in moves["source_labels"]] == [
+        "N0", "N1", "N2", "N3"]
+    conn = _OpenCtxConn(_open_ctx_rows(**{sr.SQL_ROUNDS_LABELS: collapse}))
+    result, _ = _read_open(monkeypatch, conn)
+    assert result["meters"]["count:rounds"]["source_labels"] == [
+        {"originator_nation": "ATL", "releasable_to": ["A", "B"]}]
+    assert result["meters"]["count:rounds"]["more_labels"] is False
+
+
+def test_open_context_error_from_any_statement_propagates_and_closes(monkeypatch):
+    from as_maintained import store_read as sr
+    for q in (sr.SQL_WINDOWS, sr.SQL_LATEST, sr.SQL_ROUNDS, sr.SQL_ROUNDS_LABELS,
+              sr.SQL_MOVES, sr.SQL_MOVES_LABELS):
+        conn = _OpenCtxConn(_open_ctx_rows(), error_on=q)
+        with pytest.raises(RuntimeError):
+            _read_open(monkeypatch, conn)
+        assert conn.closed
+
+
+def test_open_context_bad_json_propagates(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows(
+        **{sr.SQL_WINDOWS: dict(_WIN_ROW, fluid_trends="{nope")}))
+    with pytest.raises(ValueError):
+        _read_open(monkeypatch, conn)
+    assert conn.closed

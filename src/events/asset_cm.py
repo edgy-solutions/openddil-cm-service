@@ -64,11 +64,16 @@ from as_maintained.store_read import (
     read_declared_baseline,
     read_maintained_history,
     read_manual_discrepancies,
+    read_open_context,
 )
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
 from events import failure_episodes as fe
-from metrics import cm_failure_episode_withheld_total
+from metrics import (
+    cm_episode_context_read_total,
+    cm_failure_episode_part_withheld_total,
+    cm_failure_episode_withheld_total,
+)
 from discrepancy.analyzer import (
     compute_discrepancies,
     initialize_from_baseline,
@@ -251,7 +256,10 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
 
     record = _dict_to_record(stored)
     closed_before = len(record.closed_episodes)
+    context_before = set(record.episode_context)
     _apply_event_to_record(record, event, now_ns)
+    for discrepancy_id in sorted(set(record.episode_context) - context_before):
+        await _freeze_condition_and_usage(ctx, record, discrepancy_id, now_ns)
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
@@ -714,6 +722,12 @@ def _apply_event_to_record(
             mod_compliance=(
                 copy.deepcopy(ctx_entry.mod_compliance) if ctx_entry else []
             ),
+            condition_ref=(
+                copy.deepcopy(ctx_entry.condition_ref) if ctx_entry else None
+            ),
+            usage_at_open=(
+                copy.deepcopy(ctx_entry.usage_at_open) if ctx_entry else None
+            ),
         ))
         logger.info(
             "discrepancy_resolved asset_id=%s component=%s fault_code=%s "
@@ -1000,6 +1014,62 @@ async def _withhold_fault_before_telemetry(
     return True
 
 
+_METER_KEYS = ("count:rounds", "count:moves")
+_NOT_READ_STORE_ERROR = {"status": "not_read", "reason": "store_error"}
+
+
+async def _freeze_condition_and_usage(
+    ctx: restate.ObjectContext,
+    record: AsMaintainedRecord,
+    discrepancy_id: str,
+    now_ns: int,
+) -> None:
+    """ADR-0051 §2: freeze the asset's condition and usage as an episode opens.
+
+    One read attempt, journaled, and never a reason to refuse a fault: a
+    failure is recorded as not_read and the episode opens anyway. With no
+    store configured nothing is frozen and both fields stay None.
+    """
+    entry = record.episode_context[discrepancy_id]
+    if not store_configured():
+        return
+    dsn = _store_dsn
+    asset_id = record.asset_id
+    as_of_ns = entry.detected_at_ns
+
+    async def _read() -> dict:
+        try:
+            return await read_open_context(dsn, asset_id, as_of_ns)
+        except Exception as exc:
+            # Class name only: a driver message can carry connection details.
+            logger.warning(
+                "episode_condition_read_failed asset_id=%s error=%s",
+                asset_id, type(exc).__name__,
+            )
+            return {
+                "windows": dict(_NOT_READ_STORE_ERROR),
+                "latest": dict(_NOT_READ_STORE_ERROR),
+                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in _METER_KEYS},
+            }
+
+    result = await ctx.run("freeze-condition-and-usage-at-open", _read)
+    entry.condition_ref = {
+        "read_at_ns": now_ns,
+        "windows": result["windows"],
+        "latest": result["latest"],
+    }
+    entry.usage_at_open = {
+        "read_at_ns": now_ns,
+        "as_of_ns": as_of_ns,
+        "meters": result["meters"],
+    }
+    parts = [("windows", result["windows"]), ("latest", result["latest"])]
+    parts += [(k, result["meters"][k]) for k in _METER_KEYS]
+    for part, value in parts:
+        cm_episode_context_read_total.labels(
+            part=part, status=value.get("status", "")).inc()
+
+
 async def _emit_failure_episode(
     ctx: restate.ObjectContext,
     record: AsMaintainedRecord,
@@ -1040,6 +1110,18 @@ async def _emit_failure_episode(
         cm_failure_episode_withheld_total.labels(
             stage="emit", reason=refusal["reason"]).inc()
         return
+    withheld_names = fe.withheld_parts(
+        {"originator_nation": record.originator_nation,
+         "releasable_to": record.releasable_to},
+        dataclasses.asdict(closed),
+    )
+    for name in withheld_names:
+        cm_failure_episode_part_withheld_total.labels(part=name).inc()
+    if withheld_names:
+        logger.warning(
+            "failure_episode_part_withheld asset_id=%s episode_id=%s parts=%s",
+            record.asset_id, closed.discrepancy_id, ",".join(withheld_names),
+        )
     await ctx.run(
         "publish-failure-episode",
         lambda: _publish_kafka(  # produces: failure-episodes

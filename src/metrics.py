@@ -29,3 +29,15 @@ cm_failure_episode_withheld_total = Counter(
     "Refused failure episodes kept on failure-episodes-withheld",
     ["stage", "reason"],
 )
+
+cm_episode_context_read_total = Counter(
+    "cm_episode_context_read_total",
+    "Parts of an episode's condition and usage read at open, by outcome",
+    ["part", "status"],
+)
+
+cm_failure_episode_part_withheld_total = Counter(
+    "cm_failure_episode_part_withheld_total",
+    "Parts of a failure-episode record sent as withheld (label differs)",
+    ["part"],
+)

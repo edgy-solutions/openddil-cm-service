@@ -761,3 +761,400 @@ def test_protobuf_fault_before_first_telemetry_is_withheld(published):
     ep = json.loads(w[0][2])["episode"]
     assert ep["event_id"] == "wire-1" and ep["recorded_by"] == "operator-a"
     assert ep["component"] == "tr_module" and ep["fault_code"] == "F-1234"
+
+
+# -- condition and usage frozen at open (ADR-0051 section 2) ----------------
+
+CONTEXT_GOLDEN = (Path(__file__).parent / "golden"
+                  / "failure_episode_record_with_context.json")
+_LBL = {"originator_nation": "ATL", "releasable_to": ["BDR"]}
+STORED_CONDITION = {
+    "read_at_ns": 1700000100000000000,
+    "windows": {"status": "copied", "source_label": dict(_LBL), "values": {
+        "computed_at": "2023-11-14T22:14:30.000000+00:00",
+        "window_duration_seconds": 300,
+        "fluid_trends": {"hydraulic": {"slope": -0.5, "last": 81.25}},
+        "consumable_trends": {},
+        "component_wear_trends": {"tr_module": {"slope": 0.125, "last": 0.75}}}},
+    "latest": {"status": "copied", "source_label": dict(_LBL), "values": {
+        "last_sample_at": "2023-11-14T22:14:59.500000+00:00",
+        "posture_status": "emplaced",
+        "posture_since": "2023-11-14T21:00:00.000000+00:00",
+        "power_state": "on",
+        "health_state": "degraded"}},
+}
+STORED_USAGE = {
+    "read_at_ns": 1700000100000000000,
+    "as_of_ns": 1700000100000000000,
+    "meters": {
+        "count:rounds": {"status": "read", "value": 40,
+                         "source_labels": [dict(_LBL)], "more_labels": False},
+        "count:moves": {"status": "read", "value": 3,
+                        "source_labels": [dict(_LBL)], "more_labels": False}},
+}
+_BANNED_KEYS = (b"source_label", b"source_labels", b"more_labels")
+
+
+def _with_context(cond=None, usage=None, **over):
+    return _episode(
+        condition_ref=copy.deepcopy(STORED_CONDITION if cond is None else cond),
+        usage_at_open=copy.deepcopy(STORED_USAGE if usage is None else usage),
+        **over)
+
+
+def _build(ep, labels=LABELS):
+    value, refusal = fe.build_record(ASSET, labels, TIER, ep)
+    assert refusal is None
+    return value
+
+
+def test_context_contract_file():
+    assert _build(_with_context()) == CONTEXT_GOLDEN.read_bytes()
+
+
+def test_old_golden_unchanged_and_keys_absent_without_context():
+    value = _build(_episode())
+    assert value == GOLDEN.read_bytes()
+    assert b"condition_ref" not in value and b"usage_at_open" not in value
+    for key in ("condition_ref", "usage_at_open"):
+        assert key not in json.loads(_build(_episode(**{key: None})))
+
+
+def _mut_cond(**part_over):
+    c = copy.deepcopy(STORED_CONDITION)
+    c["windows"].update(part_over)
+    return c
+
+
+def _mut_usage(meter="count:rounds", **over):
+    u = copy.deepcopy(STORED_USAGE)
+    u["meters"][meter].update(over)
+    return u
+
+
+def _assert_clean(value):
+    for k in _BANNED_KEYS:
+        assert k not in value
+
+
+def _others_untouched_cond(obj):
+    assert obj["condition_ref"]["latest"]["status"] == "copied"
+    assert obj["usage_at_open"]["meters"]["count:rounds"]["status"] == "read"
+    assert obj["usage_at_open"]["meters"]["count:moves"]["status"] == "read"
+
+
+def test_label_equal_gives_values_and_no_source_keys():
+    value = _build(_with_context())
+    _assert_clean(value)
+    obj = json.loads(value)
+    assert obj["condition_ref"]["windows"] == {
+        "status": "copied", "values": STORED_CONDITION["windows"]["values"]}
+    assert obj["usage_at_open"]["meters"]["count:rounds"] == {
+        "status": "read", "value": 40}
+
+
+_WITHHELD = {"status": "withheld", "reason": "label_differs"}
+
+
+@pytest.mark.parametrize("label", [
+    {"originator_nation": "CCC", "releasable_to": ["BDR"]},
+    {"originator_nation": None, "releasable_to": ["BDR"]},
+    {"originator_nation": "ATL", "releasable_to": ["BDR", "DDD"]},
+    {"originator_nation": "ATL", "releasable_to": []},
+])
+def test_window_label_differs_withholds_that_part_only(label):
+    value = _build(_with_context(cond=_mut_cond(source_label=label)))
+    _assert_clean(value)
+    obj = json.loads(value)
+    assert obj["condition_ref"]["windows"] == _WITHHELD
+    _others_untouched_cond(obj)
+    assert fe.withheld_parts(LABELS, _with_context(
+        cond=_mut_cond(source_label=label))) == ["condition_ref.windows"]
+
+
+def test_same_set_other_order_with_repeat_is_equal():
+    labels = {"originator_nation": "ATL", "releasable_to": ["DDD", "BDR", "BDR"]}
+    src = {"originator_nation": "ATL", "releasable_to": ["BDR", "DDD"]}
+    value = _build(_with_context(cond=_mut_cond(source_label=src)), labels)
+    _assert_clean(value)
+    assert json.loads(value)["condition_ref"]["windows"]["status"] == "copied"
+
+
+def test_meter_one_label_differs_withholds_that_meter_only():
+    other = {"originator_nation": "CCC", "releasable_to": ["BDR"]}
+    usage = _mut_usage(source_labels=[dict(_LBL), other])
+    value = _build(_with_context(usage=usage))
+    _assert_clean(value)
+    meters = json.loads(value)["usage_at_open"]["meters"]
+    assert meters["count:rounds"] == _WITHHELD
+    assert meters["count:moves"] == {"status": "read", "value": 3}
+    assert json.loads(value)["condition_ref"]["windows"]["status"] == "copied"
+
+
+def test_meter_more_labels_withholds():
+    value = _build(_with_context(usage=_mut_usage("count:moves", more_labels=True)))
+    _assert_clean(value)
+    meters = json.loads(value)["usage_at_open"]["meters"]
+    assert meters["count:moves"] == _WITHHELD
+    assert meters["count:rounds"]["status"] == "read"
+
+
+def test_meter_empty_source_labels_passes():
+    value = _build(_with_context(usage=_mut_usage(source_labels=[])))
+    _assert_clean(value)
+    assert json.loads(value)["usage_at_open"]["meters"]["count:rounds"] == {
+        "status": "read", "value": 40}
+
+
+_MAL = {"status": "not_read", "reason": "malformed"}
+
+
+@pytest.mark.parametrize("bad", [[], "x", 7, {"status": "weird"},
+                                 {"status": "copied", "source_label": dict(_LBL)},
+                                 {"status": "not_read", "reason": "other"}])
+def test_malformed_part_is_malformed_for_that_part_only(bad):
+    cond = copy.deepcopy(STORED_CONDITION)
+    cond["windows"] = bad
+    obj = json.loads(_build(_with_context(cond=cond)))
+    assert obj["condition_ref"]["windows"] == _MAL
+    _others_untouched_cond(obj)
+
+
+@pytest.mark.parametrize("over", [{"value": -1}, {"value": True},
+                                  {"value": "4"}, {"status": "weird"},
+                                  {"source_labels": "x"}, {"more_labels": 0}])
+def test_malformed_meter_is_malformed_for_that_meter_only(over):
+    obj = json.loads(_build(_with_context(usage=_mut_usage(**over))))
+    assert obj["usage_at_open"]["meters"]["count:rounds"] == _MAL
+    assert obj["usage_at_open"]["meters"]["count:moves"]["status"] == "read"
+    assert obj["condition_ref"]["windows"]["status"] == "copied"
+
+
+@pytest.mark.parametrize("junk", [[], "s", 5, {}, {"meters": []}])
+def test_malformed_whole_values_never_raise(junk):
+    obj = json.loads(_build(_episode(condition_ref=junk, usage_at_open=junk)))
+    assert obj["condition_ref"]["windows"] == _MAL
+    assert obj["usage_at_open"]["meters"]["count:moves"] == _MAL
+    assert obj["condition_ref"]["read_at_ns"] == 0
+    assert obj["usage_at_open"]["as_of_ns"] == 0
+
+
+def test_passthrough_forms_and_ns_fallback():
+    cond = {"read_at_ns": True,
+            "windows": {"status": "no_row"},
+            "latest": {"status": "not_read", "reason": "too_large"}}
+    usage = {"read_at_ns": -4, "as_of_ns": "9", "meters": {
+        "count:rounds": {"status": "not_read", "reason": "store_error"},
+        "count:moves": {"status": "not_read", "reason": "too_large"}}}
+    obj = json.loads(_build(_episode(condition_ref=cond, usage_at_open=usage)))
+    assert obj["condition_ref"] == {
+        "read_at_ns": 0, "windows": {"status": "no_row"},
+        "latest": {"status": "not_read", "reason": "too_large"}}
+    assert obj["usage_at_open"]["read_at_ns"] == 0
+    assert obj["usage_at_open"]["as_of_ns"] == 0
+    assert obj["usage_at_open"]["meters"]["count:rounds"] == {
+        "status": "not_read", "reason": "store_error"}
+    assert obj["usage_at_open"]["meters"]["count:moves"] == _MAL
+
+
+def test_withheld_parts_order_and_counter(published, caplog):
+    other = {"originator_nation": "CCC", "releasable_to": []}
+    cond = copy.deepcopy(STORED_CONDITION)
+    cond["windows"]["source_label"] = dict(other)
+    cond["latest"]["source_label"] = dict(other)
+    usage = copy.deepcopy(STORED_USAGE)
+    usage["meters"]["count:rounds"]["more_labels"] = True
+    usage["meters"]["count:moves"]["source_labels"] = [dict(other)]
+    ep = _episode(condition_ref=cond, usage_at_open=usage)
+    names = ["condition_ref.windows", "condition_ref.latest",
+             "usage_at_open.count:rounds", "usage_at_open.count:moves"]
+    assert fe.withheld_parts(LABELS, ep) == names
+    assert fe.withheld_parts(LABELS, _episode()) == []
+    assert fe.withheld_parts(LABELS, _with_context()) == []
+
+    from metrics import cm_failure_episode_part_withheld_total as ctr
+
+    def val(n):
+        return ctr.labels(part=n)._value.get()
+    before = {n: val(n) for n in names}
+    ctx = _labelled_ctx()
+    record = asset_cm._dict_to_record(ctx._state["am_state"])
+    closed = asset_cm._closed_from_dict(ep)
+    with caplog.at_level("WARNING"):
+        asyncio.run(asset_cm._emit_failure_episode(ctx, record, closed))
+    assert {n: val(n) - before[n] for n in names} == {n: 1 for n in names}
+    line = [r.getMessage() for r in caplog.records
+            if "failure_episode_part_withheld" in r.getMessage()]
+    assert len(line) == 1 and ASSET in line[0] and ep["discrepancy_id"] in line[0]
+    assert "CCC" not in line[0]
+
+
+# -- the open path ----------------------------------------------------------
+
+_STORE_RESULT = {
+    "windows": {"status": "copied", "source_label": dict(_LBL),
+                "values": {"computed_at": None, "window_duration_seconds": 300,
+                           "fluid_trends": {}, "consumable_trends": {},
+                           "component_wear_trends": {}}},
+    "latest": {"status": "no_row"},
+    "meters": {
+        "count:rounds": {"status": "read", "value": 7,
+                         "source_labels": [dict(_LBL)], "more_labels": False},
+        "count:moves": {"status": "read", "value": 2,
+                        "source_labels": [], "more_labels": False}},
+}
+
+
+@pytest.fixture
+def store(monkeypatch):
+    monkeypatch.delenv("PGHOST", raising=False)
+    calls: list[tuple] = []
+    box = {"result": _STORE_RESULT, "error": None}
+
+    async def fake(dsn, asset_id, as_of_ns):
+        calls.append((dsn, asset_id, as_of_ns))
+        if box["error"] is not None:
+            raise box["error"]
+        return copy.deepcopy(box["result"])
+
+    monkeypatch.setattr(asset_cm, "read_open_context", fake)
+    yield calls, box
+    asset_cm.set_store_dsn(None)
+
+
+def _store_ctx():
+    ctx = _labelled_ctx()          # before the store is on: observe reads it
+    asset_cm.set_store_dsn("postgresql://u:p@store.invalid/db")
+    return ctx
+
+
+def _context_entry(ctx):
+    (entry,) = ctx._state["am_state"]["episode_context"].values()
+    return entry
+
+
+def test_open_freezes_condition_and_usage(store):
+    calls, _ = store
+    ctx = _store_ctx()
+    _open(ctx)
+    entry = _context_entry(ctx)
+    now = entry["detected_at_ns"]
+    assert calls == [("postgresql://u:p@store.invalid/db", ASSET, now)]
+    assert entry["condition_ref"] == {
+        "read_at_ns": now, "windows": _STORE_RESULT["windows"],
+        "latest": _STORE_RESULT["latest"]}
+    assert entry["usage_at_open"] == {
+        "read_at_ns": now, "as_of_ns": now, "meters": _STORE_RESULT["meters"]}
+    assert any(l == "freeze-condition-and-usage-at-open" for l, _ in ctx.runs)
+
+
+def test_second_report_and_mod_applied_never_read_again(store):
+    calls, _ = store
+    ctx = _store_ctx()
+    _open(ctx)
+    before = copy.deepcopy(_context_entry(ctx))
+    ctx._now_ns += 10**9
+    _open(ctx, event_id="e2")                      # a second source, same episode
+    asyncio.run(apply_cm_event(ctx, {"modApplied": {"modId": "MWO-X"}}))
+    assert len(calls) == 1
+    assert _context_entry(ctx)["condition_ref"] == before["condition_ref"]
+    assert _context_entry(ctx)["usage_at_open"] == before["usage_at_open"]
+
+
+def test_reader_error_opens_anyway_with_not_read(store, caplog):
+    calls, box = store
+    box["error"] = RuntimeError("password=hunter2 host=db.internal")
+    ctx = _store_ctx()
+    with caplog.at_level("WARNING"):
+        _open(ctx)
+    st = ctx._state["am_state"]
+    assert len(st["manual_discrepancies"]) == 1
+    nr = {"status": "not_read", "reason": "store_error"}
+    entry = _context_entry(ctx)
+    assert entry["condition_ref"]["windows"] == nr
+    assert entry["condition_ref"]["latest"] == nr
+    assert entry["usage_at_open"]["meters"] == {"count:rounds": nr, "count:moves": nr}
+    assert "episode_condition_read_failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "hunter2" not in caplog.text and "db.internal" not in caplog.text
+    assert len(calls) == 1
+
+
+def test_no_store_reads_nothing_and_record_has_no_keys(published, monkeypatch):
+    monkeypatch.delenv("PGHOST", raising=False)
+    asset_cm.set_store_dsn(None)
+    called = []
+
+    async def fake(*a):
+        called.append(a)
+        raise AssertionError("must not be read")
+
+    monkeypatch.setattr(asset_cm, "read_open_context", fake)
+    ctx = _labelled_ctx()
+    _open(ctx)
+    entry = _context_entry(ctx)
+    assert entry["condition_ref"] is None and entry["usage_at_open"] is None
+    ctx._now_ns += 60 * 10**9
+    _close(ctx)
+    assert called == []
+    (rec,) = _fe(published)
+    assert b"condition_ref" not in rec[2] and b"usage_at_open" not in rec[2]
+
+
+def test_close_carries_both_and_round_trips(store, published):
+    ctx = _store_ctx()
+    _open(ctx)
+    d = ctx._state["am_state"]
+    want_cond = copy.deepcopy(_context_entry(ctx)["condition_ref"])
+    want_use = copy.deepcopy(_context_entry(ctx)["usage_at_open"])
+    for _ in range(2):
+        d = asset_cm._record_to_dict(asset_cm._dict_to_record(d))
+    (entry,) = d["episode_context"].values()
+    assert entry["condition_ref"] == want_cond and entry["usage_at_open"] == want_use
+    ctx._now_ns += 60 * 10**9
+    _close(ctx)
+    st = ctx._state["am_state"]
+    (closed,) = st["closed_episodes"]
+    assert closed["condition_ref"] == want_cond and closed["usage_at_open"] == want_use
+    (rec,) = _fe(published)
+    want, _ = fe.build_record(ASSET, LABELS, TIER, closed)
+    assert rec[2] == want
+    obj = json.loads(rec[2])
+    assert "condition_ref" in obj and "usage_at_open" in obj
+    for _ in range(2):
+        st = asset_cm._record_to_dict(asset_cm._dict_to_record(st))
+    assert st["closed_episodes"][0]["condition_ref"] == want_cond
+    assert st["closed_episodes"][0]["usage_at_open"] == want_use
+
+
+def test_replaying_the_open_does_not_read_twice(store):
+    calls, _ = store
+    base = _labelled_ctx()
+    asset_cm.set_store_dsn("postgresql://u:p@store.invalid/db")
+    before = copy.deepcopy(base._state)
+    first = JournalCtx(ASSET, base._now_ns)
+    first._state = copy.deepcopy(before)
+    asyncio.run(apply_cm_event(first, _episode_cm_event(
+        event_id="e1", recorded_by="operator-a", source="operator_report",
+        component="tr_module", fault_code="F-1234")))
+    retry = JournalCtx(ASSET, base._now_ns, journal=first.journal)
+    retry._state = copy.deepcopy(before)
+    asyncio.run(apply_cm_event(retry, _episode_cm_event(
+        event_id="e1", recorded_by="operator-a", source="operator_report",
+        component="tr_module", fault_code="F-1234")))
+    assert len(calls) == 1
+    assert _context_entry(retry)["condition_ref"] == _context_entry(first)["condition_ref"]
+
+
+def test_backfill_matches_live_emit_with_context(store, published):
+    ctx = _store_ctx()
+    _open(ctx)
+    ctx._now_ns += 60 * 10**9
+    _close(ctx)
+    (live,) = _fe(published)
+    st = copy.deepcopy(ctx._state["am_state"])
+    row = {"service_key": ASSET, "value_utf8": json.dumps(st)}
+    _, out = _run(["http://admin-a:9070"], fetch=_fetch([row]))
+    (back,) = [o for o in out if o[0] == fe.TOPIC]
+    assert back[2] == live[2]
+    assert b"condition_ref" in back[2]
