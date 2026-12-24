@@ -1747,18 +1747,56 @@ def test_only_emitting_declared_reads_no_meter_and_is_not_not_declared(
     assert _nd_counts() == before
 
 
-@pytest.mark.parametrize("how, status, reason", [
-    ("none_listed", "not_declared", "none_listed"),
-    ("not_listed", "not_read", "variant_not_listed"),
+def _field_is(message, name):
+    """True when a whole field of the line is the name: a word on its own, or
+    the whole value of a key=value field. A name that is only part of a longer
+    word is not a field."""
+    for token in message.split():
+        token = token.strip(".,;:()[]'\"")
+        if token == name or token.partition("=")[2] == name:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("message, name, want", [
+    ("episode_usage_not_read asset_id=a at=open reason=r", "usage", False),
+    ("episode_usage_not_read asset_id=a at=open reason=r", "not", False),
+    ("episode_usage_not_read asset_id=a-usage at=open", "usage", False),
+    ("episode_usage_not_read variant=usage at=open", "usage", True),
+    ("no meters for the variant usage, at open", "usage", True),
+    ("no meters for variant 'usage'", "usage", True),
+    ("usage", "usage", True),
+    ("", "usage", False),
+])
+def test_a_name_counts_only_as_a_whole_field(message, name, want):
+    assert _field_is(message, name) is want
+
+
+@pytest.mark.parametrize("how, status, reason, in_file", [
+    ("none_listed", "not_declared", "none_listed", None),
+    ("not_listed", "not_read", "variant_not_listed", "NO_SUCH_VARIANT"),
+    # A file variant whose name is part of the lines' fixed text, or is the
+    # whole value of one of their fields, is still not named by them.
+    ("not_listed", "not_read", "variant_not_listed", "usage"),
+    ("not_listed", "not_read", "variant_not_listed", "open"),
+    ("unknown", "not_read", "variant_unknown", None),
 ])
 def test_no_meters_warns_once_at_each_end_with_status_and_reason(
-        declared, caplog, how, status, reason):
+        declared, caplog, monkeypatch, how, status, reason, in_file):
     import logging
     ctx = _store_ctx()
+    own = _variant_of(ctx)
     if how == "none_listed":
         _declare(ctx, ())
+    elif how == "not_listed":
+        _declare(ctx, ("count:rounds",), variant=in_file)
     else:
-        _declare(ctx, ("count:rounds",), variant="NO_SUCH_VARIANT")
+        # The asset's own variant is listed with a meter; only the baseline
+        # is not held when the meters are looked up.
+        _declare(ctx, ("count:rounds",))
+        monkeypatch.setattr(
+            asset_cm, "_declared_meters",
+            _with_lookup(asset_cm._declared_meters, lambda bid: None))
     with caplog.at_level(logging.WARNING, logger="cm_service.asset_cm"):
         _open_close(ctx)
     records = [r for r in caplog.records
@@ -1768,10 +1806,12 @@ def test_no_meters_warns_once_at_each_end_with_status_and_reason(
         f"episode_usage_{status} asset_id={ASSET} at=open reason={reason}",
         f"episode_usage_{status} asset_id={ASSET} at=close reason={reason}"]
     assert all(r.levelno == logging.WARNING for r in records)
-    # The lines name the reason and never a variant: not the asset's, and
-    # not one from the file.
-    for name in (_variant_of(ctx), "NO_SUCH_VARIANT"):
-        assert not any(name in r.getMessage() for r in caplog.records)
+    # The two lines are held whole above, so they name no variant. No other
+    # line of the run names one either, the asset's or one from the file, as
+    # a whole field.
+    others = [r.getMessage() for r in caplog.records if r not in records]
+    for name in filter(None, (own, in_file)):
+        assert not [m for m in others if _field_is(m, name)]
 
 
 def test_declared_kinds_do_not_warn(declared, caplog):
