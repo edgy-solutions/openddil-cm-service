@@ -2304,7 +2304,11 @@ def test_open_context_too_large(monkeypatch):
     big = dict(_WIN_ROW, fluid_trends=json.dumps({"x": "y" * sr.MAX_COPIED_PART_CHARS}))
     conn = _OpenCtxConn(_open_ctx_rows(**{sr.SQL_WINDOWS: big}))
     result, _ = _read_open(monkeypatch, conn)
-    assert result["windows"] == {"status": "not_read", "reason": "too_large"}
+    # The label is kept beside the reason: it is compared on the way out,
+    # before the size is told. No value of the row is kept.
+    assert result["windows"] == {
+        "status": "not_read", "reason": "too_large",
+        "source_label": {"originator_nation": "ATL", "releasable_to": ["A", "B"]}}
     assert result["latest"]["status"] == "copied"
 
 

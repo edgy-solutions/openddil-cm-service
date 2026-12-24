@@ -180,13 +180,14 @@ def _json_col(value):
 
 
 def _copied_part(values: dict, row) -> dict:
+    # The label is kept with an over-size part too. That a row is over the
+    # cap is itself read from the row, so it leaves under the row's label
+    # like any value (failure_episodes._wire_part).
+    label = _label(row["originator_nation"], row["releasable_to"])
     if len(json.dumps(values, separators=(",", ":"))) > MAX_COPIED_PART_CHARS:
-        return {"status": "not_read", "reason": "too_large"}
-    return {
-        "status": "copied",
-        "source_label": _label(row["originator_nation"], row["releasable_to"]),
-        "values": values,
-    }
+        return {"status": "not_read", "reason": "too_large",
+                "source_label": label}
+    return {"status": "copied", "source_label": label, "values": values}
 
 
 async def _meter(conn, count_sql: str, label_sql: str, asset_id: str, as_of) -> dict:
@@ -210,7 +211,13 @@ async def _meter(conn, count_sql: str, label_sql: str, asset_id: str, as_of) -> 
 
 
 async def read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
-    """Read an asset's condition and usage as of an episode's detection.
+    """Read an asset's condition and usage for an episode that is opening.
+
+    Only the two meters are as of as_of_ns, the episode's detection: each
+    counts rows up to that time. The windows and latest parts are the rows
+    as they stand when this runs. Both tables hold the latest row only, so
+    there is no earlier row to read; the caller records the read time
+    beside them.
 
     Returns {"windows": part, "latest": part, "meters": {"count:rounds": m,
     "count:moves": m}} where a part is copied, no_row or too_large and a

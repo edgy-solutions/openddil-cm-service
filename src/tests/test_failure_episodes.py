@@ -991,6 +991,125 @@ def test_malformed_meter_is_malformed_for_that_meter_only(over):
     assert obj["condition_ref"]["windows"]["status"] == "copied"
 
 
+# The comparison is exact: no case folding, no trimming, and an entry that
+# is the empty string is an entry. Each of these source labels differs from
+# the record's ATL / ["BDR"].
+@pytest.mark.parametrize("label", [
+    {"originator_nation": "atl", "releasable_to": ["BDR"]},
+    {"originator_nation": "ATL", "releasable_to": ["bdr"]},
+    {"originator_nation": " ATL", "releasable_to": ["BDR"]},
+    {"originator_nation": "ATL ", "releasable_to": ["BDR"]},
+    {"originator_nation": "ATL", "releasable_to": ["BDR "]},
+    {"originator_nation": "ATL", "releasable_to": [" BDR"]},
+    {"originator_nation": "ATL", "releasable_to": ["BDR", ""]},
+    {"originator_nation": "ATL", "releasable_to": [""]},
+])
+def test_label_case_whitespace_and_empty_entry_differ(label):
+    obj = json.loads(_build(_with_context(cond=_mut_cond(source_label=label))))
+    assert obj["condition_ref"]["windows"] == _WITHHELD
+    _others_untouched_cond(obj)
+    usage = _mut_usage(source_labels=[dict(label)])
+    obj = json.loads(_build(_with_context(usage=usage)))
+    assert obj["usage_at_open"]["meters"]["count:rounds"] == _WITHHELD
+
+
+def test_empty_string_entry_is_not_the_empty_list():
+    # A record released to nobody further ([]) against a source row whose
+    # list holds one empty string, and the reverse.
+    nobody = {"originator_nation": "ATL", "releasable_to": []}
+    blank = {"originator_nation": "ATL", "releasable_to": [""]}
+    for rec, src in ((nobody, blank), (blank, nobody)):
+        obj = json.loads(_build(
+            _with_context(cond=_mut_cond(source_label=dict(src))), labels=rec))
+        assert obj["condition_ref"]["windows"] == _WITHHELD
+    obj = json.loads(_build(
+        _with_context(cond=_mut_cond(source_label=dict(nobody))), labels=nobody))
+    assert obj["condition_ref"]["windows"]["status"] == "copied"
+
+
+@pytest.mark.parametrize("rec,src", [
+    (["BDR", "DDD"], ["BDR"]),           # source is a subset of the record
+    (["BDR"], ["BDR", "DDD"]),           # source is a superset
+    (["BDR", "DDD"], ["BDR", "EEE"]),    # they overlap
+    (["BDR"], []),
+    ([], ["BDR"]),
+])
+def test_subset_and_superset_release_lists_differ(rec, src):
+    labels = {"originator_nation": "ATL", "releasable_to": rec}
+    source = {"originator_nation": "ATL", "releasable_to": src}
+    obj = json.loads(_build(
+        _with_context(cond=_mut_cond(source_label=dict(source)),
+                      usage=_mut_usage(source_labels=[dict(source)])),
+        labels=labels))
+    assert obj["condition_ref"]["windows"] == _WITHHELD
+    assert obj["usage_at_open"]["meters"]["count:rounds"] == _WITHHELD
+
+
+def test_release_list_order_and_repeats_do_not_differ():
+    labels = {"originator_nation": "ATL", "releasable_to": ["DDD", "BDR"]}
+    source = {"originator_nation": "ATL", "releasable_to": ["BDR", "DDD", "BDR"]}
+    obj = json.loads(_build(
+        _with_context(cond=_mut_cond(source_label=source)), labels=labels))
+    assert obj["condition_ref"]["windows"]["status"] == "copied"
+
+
+_TOO_LARGE = {"status": "not_read", "reason": "too_large"}
+
+
+def _over_size(label):
+    part = {"status": "not_read", "reason": "too_large"}
+    if label is not _ABSENT:
+        part["source_label"] = label
+    cond = copy.deepcopy(STORED_CONDITION)
+    cond["windows"] = part
+    return cond
+
+
+_ABSENT = object()
+
+
+def test_over_size_part_with_the_records_label_says_too_large():
+    value = _build(_with_context(cond=_over_size(dict(_LBL))))
+    _assert_clean(value)
+    obj = json.loads(value)
+    assert obj["condition_ref"]["windows"] == _TOO_LARGE
+    _others_untouched_cond(obj)
+
+
+# That a source row is over the cap is read from that row, so it is told
+# only under the row's label. With a differing label, or none to compare,
+# the part reads exactly as any other withheld part.
+@pytest.mark.parametrize("label", [
+    {"originator_nation": "CCC", "releasable_to": ["BDR"]},
+    {"originator_nation": "ATL", "releasable_to": ["BDR", "DDD"]},
+    {"originator_nation": "ATL", "releasable_to": []},
+    {"originator_nation": "ATL", "releasable_to": None},
+    {"originator_nation": None, "releasable_to": ["BDR"]},
+    {"originator_nation": "atl", "releasable_to": ["BDR"]},
+    {},
+    None,
+    "ATL",
+    [dict(_LBL)],
+    _ABSENT,
+])
+def test_over_size_part_with_a_differing_label_is_withheld(label):
+    ep = _with_context(cond=_over_size(label))
+    value = _build(ep)
+    _assert_clean(value)
+    obj = json.loads(value)
+    assert obj["condition_ref"]["windows"] == _WITHHELD
+    assert b"too_large" not in value
+    _others_untouched_cond(obj)
+    assert fe.withheld_parts(LABELS, ep) == ["condition_ref.windows"]
+
+
+def test_over_size_and_copied_parts_are_withheld_alike():
+    other = {"originator_nation": "CCC", "releasable_to": ["BDR"]}
+    big = json.loads(_build(_with_context(cond=_over_size(dict(other)))))
+    small = json.loads(_build(_with_context(cond=_mut_cond(source_label=dict(other)))))
+    assert big == small
+
+
 @pytest.mark.parametrize("junk", [[], "s", 5, {}, {"meters": []}])
 def test_malformed_whole_values_never_raise(junk):
     obj = json.loads(_build(_episode(condition_ref=junk, usage_at_open=junk)))
@@ -1003,14 +1122,14 @@ def test_malformed_whole_values_never_raise(junk):
 def test_passthrough_forms_and_ns_fallback():
     cond = {"read_at_ns": True,
             "windows": {"status": "no_row"},
-            "latest": {"status": "not_read", "reason": "too_large"}}
+            "latest": {"status": "not_read", "reason": "store_error"}}
     usage = {"read_at_ns": -4, "as_of_ns": "9", "meters": {
         "count:rounds": {"status": "not_read", "reason": "store_error"},
         "count:moves": {"status": "not_read", "reason": "too_large"}}}
     obj = json.loads(_build(_episode(condition_ref=cond, usage_at_open=usage)))
     assert obj["condition_ref"] == {
         "read_at_ns": 0, "windows": {"status": "no_row"},
-        "latest": {"status": "not_read", "reason": "too_large"}}
+        "latest": {"status": "not_read", "reason": "store_error"}}
     assert obj["usage_at_open"]["read_at_ns"] == 0
     assert obj["usage_at_open"]["as_of_ns"] == 0
     assert obj["usage_at_open"]["meters"]["count:rounds"] == {

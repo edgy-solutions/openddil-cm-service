@@ -1027,8 +1027,10 @@ async def _freeze_condition_and_usage(
     """ADR-0051 §2: freeze the asset's condition and usage as an episode opens.
 
     One read attempt, journaled, and never a reason to refuse a fault: a
-    failure is recorded as not_read and the episode opens anyway. With no
-    store configured nothing is frozen and both fields stay None.
+    failure is recorded as not_read and the episode opens anyway. The read
+    can delay the open: it is bounded (store_read.OPEN_CONTEXT_BUDGET_SECONDS
+    plus the close), about twelve seconds at most. With no store configured
+    nothing is frozen and both fields stay None.
     """
     entry = record.episode_context[discrepancy_id]
     if not store_configured():

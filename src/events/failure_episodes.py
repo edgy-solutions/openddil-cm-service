@@ -10,8 +10,18 @@ asset's condition and usage frozen when the episode opened (ADR-0051 section
 2). They appear only when the episode has them, so a record for an episode
 with nothing frozen is unchanged. A copied value leaves only when its source
 label equals the record's label; otherwise that part is a withheld marker.
-The golden file src/tests/golden/failure_episode_record_with_context.json is
-the contract for the two keys.
+The comparison is exact: no case folding, no trimming, and the release
+lists must hold the same entries (order and repeats aside). That a source
+row was too large to copy is told under the same rule, since it is read
+from the row. The golden file
+src/tests/golden/failure_episode_record_with_context.json is the contract
+for the two keys.
+
+The two sides treat an undeclared release list differently. A source row
+with none (missing or null) equals no record, so nothing read from it
+leaves. The record's own list, when the asset's label has none, goes out as
+the empty list, as it did before the two keys existed; that record
+therefore equals a source row declared as the empty list, and no other.
 
 A record is never written without a declared label (ADR-0029 section 7,
 ADR-0055 section 1a: a default is not a declaration). A refusal is returned,
@@ -85,8 +95,17 @@ def _wire_part(part, nation, releasable) -> dict:
     status = part.get("status")
     if status == "no_row":
         return {"status": "no_row"}
-    if status == "not_read" and part.get("reason") in ("store_error", "too_large"):
-        return {"status": "not_read", "reason": part["reason"]}
+    if status == "not_read" and part.get("reason") == "store_error":
+        return {"status": "not_read", "reason": "store_error"}
+    if status == "not_read" and part.get("reason") == "too_large":
+        # The label is compared before the size is told: that a source row
+        # is over the cap is read from that row. A stored part with no
+        # label to compare is withheld.
+        src = part.get("source_label")
+        if isinstance(src, dict) and _labels_equal(
+                [src], False, nation, releasable):
+            return {"status": "not_read", "reason": "too_large"}
+        return _label_differs()
     if (status == "copied" and isinstance(part.get("values"), dict)
             and isinstance(part.get("source_label"), dict)):
         if _labels_equal([part["source_label"]], False, nation, releasable):
@@ -209,6 +228,9 @@ def build_record(
         "region_id": (tier["region_id"]
                       if isinstance(tier.get("region_id"), str) else ""),
     }
+    # The same default as the record's own releasable_to above: a label
+    # with no release list is compared as the empty list, so the parts are
+    # judged against exactly the label the record goes out under.
     releasable = list(labels.get("releasable_to") or [])
     if ep.get("condition_ref") is not None:
         obj["condition_ref"] = wire_condition(ep["condition_ref"], nation, releasable)

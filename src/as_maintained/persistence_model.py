@@ -110,8 +110,9 @@ class EpisodeContextRecord:
     """The asset's configuration frozen at the moment an episode OPENED
     (ADR-0051 §2): the baseline and mod list, the condition_ref (a copy of
     the asset's telemetry windows and latest-state rows) and usage_at_open
-    (rounds and moves counters as of detection). The last two are None when
-    nothing was frozen (no store configured).
+    (rounds and moves counters as of detection; the copied rows are as they
+    stood at the read, whose time is kept beside them). The last two are
+    None when nothing was frozen (no store configured).
 
     Kept OFF DiscrepancyRecord on purpose: that dataclass is the wire shape
     of `discrepancies` / `manual_discrepancies` on asset-cm-state, and
