@@ -76,6 +76,7 @@ from metrics import (
     cm_episode_context_read_total,
     cm_episode_usage_close_read_total,
     cm_episode_usage_not_declared_total,
+    cm_episode_usage_not_read_total,
     cm_failure_episode_part_withheld_total,
     cm_failure_episode_withheld_total,
 )
@@ -1039,7 +1040,12 @@ _NOT_READ_NO_READER = {"status": "not_read", "reason": "no_reader"}
 def _declared_meters(baseline_id: str) -> tuple[tuple[str, ...], str]:
     """The meter kinds declared for the variant of an episode's frozen
     baseline, and the reason when none is: (kinds, reason). With no
-    declarations installed both default meters are read."""
+    declarations installed both default meters are read.
+
+    The three reasons are not one case. none_listed is a declaration: the
+    variant is listed with no meters. variant_unknown (the baseline is not
+    held, so the variant is not known) and variant_not_listed (the file has
+    no entry for the variant) say nothing was declared about the variant."""
     if _usage_meters is None:
         return (_METER_KEYS, "")
     baseline = _baseline_by_id(baseline_id) if baseline_id else None
@@ -1053,11 +1059,43 @@ def _declared_meters(baseline_id: str) -> tuple[tuple[str, ...], str]:
     return (kinds, "")
 
 
+def _usage_status(reason: str) -> str:
+    """The status of a usage with no meter. not_declared only for a variant
+    listed with no meters; a variant the declarations do not know is
+    not_read, so it never reads as a deliberate empty declaration."""
+    return "not_declared" if reason == "none_listed" else "not_read"
+
+
+def _mark_no_meters(result: dict, reason: str, asset_id: str, at: str) -> None:
+    status = _usage_status(reason)
+    result["usage_status"] = status
+    result["usage_reason"] = reason
+    logger.warning(
+        "episode_usage_%s asset_id=%s at=%s reason=%s",
+        status, asset_id, at, reason,
+    )
+
+
+def _count_no_meters(result: dict, at: str) -> None:
+    status = result.get("usage_status")
+    reason = result.get("usage_reason", "")
+    if status == "not_declared":
+        cm_episode_usage_not_declared_total.labels(at=at, reason=reason).inc()
+    elif status == "not_read":
+        cm_episode_usage_not_read_total.labels(at=at, reason=reason).inc()
+
+
 def _usage_form(now_ns: int, as_of_ns: int, result: dict) -> dict:
+    """The stored usage. A not_read usage keeps its reason on the stored
+    record; a not_declared one has one reason only and stores none."""
     usage = {"read_at_ns": now_ns, "as_of_ns": as_of_ns,
              "meters": result["meters"]}
-    if result.get("usage_status") == "not_declared":
+    status = result.get("usage_status")
+    if status == "not_declared":
         usage["status"] = "not_declared"
+    elif status == "not_read":
+        usage["status"] = "not_read"
+        usage["reason"] = result.get("usage_reason", "")
     return usage
 
 
@@ -1078,9 +1116,12 @@ async def _freeze_condition_and_usage(
     Which meters are read is decided inside the journaled step, from the
     declarations for the variant of the episode's frozen baseline. Only the
     declared kinds are read. A declared kind with no reader is recorded as
-    not_read with reason no_reader. With no kind declared the usage is
-    recorded with status not_declared and no meter, never a zero. With no
-    declarations installed, count:rounds and count:moves are read.
+    not_read with reason no_reader. A variant listed with no kind is
+    recorded with status not_declared and no meter, never a zero. A variant
+    the declarations do not know (its baseline is not held, or the file has
+    no entry for it) is recorded with status not_read, its reason and no
+    meter, never a zero. With no declarations installed, count:rounds and
+    count:moves are read.
     """
     entry = record.episode_context[discrepancy_id]
     if not store_configured():
@@ -1116,12 +1157,7 @@ async def _freeze_condition_and_usage(
                 else dict(_NOT_READ_NO_READER))
             for k in _METER_KINDS if k in kinds}
         if not kinds:
-            result["usage_status"] = "not_declared"
-            result["usage_reason"] = reason
-            logger.warning(
-                "episode_usage_not_declared asset_id=%s at=open reason=%s",
-                asset_id, reason,
-            )
+            _mark_no_meters(result, reason, asset_id, "open")
         return result
 
     result = await ctx.run("freeze-condition-and-usage-at-open", _read)
@@ -1136,9 +1172,7 @@ async def _freeze_condition_and_usage(
     for part, value in parts:
         cm_episode_context_read_total.labels(
             part=part, status=value.get("status", "")).inc()
-    if result.get("usage_status") == "not_declared":
-        cm_episode_usage_not_declared_total.labels(
-            at="open", reason=result.get("usage_reason", "")).inc()
+    _count_no_meters(result, "open")
 
 
 async def _read_usage_at_close(
@@ -1192,12 +1226,7 @@ async def _read_usage_at_close(
                 else dict(_NOT_READ_NO_READER))
             for k in _METER_KINDS if k in kinds}
         if not kinds:
-            result["usage_status"] = "not_declared"
-            result["usage_reason"] = reason
-            logger.warning(
-                "episode_usage_not_declared asset_id=%s at=close reason=%s",
-                asset_id, reason,
-            )
+            _mark_no_meters(result, reason, asset_id, "close")
         return result
 
     result = await ctx.run("read-usage-at-close", _read)
@@ -1205,9 +1234,7 @@ async def _read_usage_at_close(
     for k, m in result["meters"].items():
         cm_episode_usage_close_read_total.labels(
             meter=k, status=m.get("status", "")).inc()
-    if result.get("usage_status") == "not_declared":
-        cm_episode_usage_not_declared_total.labels(
-            at="close", reason=result.get("usage_reason", "")).inc()
+    _count_no_meters(result, "close")
 
 
 async def _emit_failure_episode(

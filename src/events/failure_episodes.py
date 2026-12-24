@@ -151,17 +151,19 @@ def wire_condition(cond, nation, releasable) -> dict:
 
 def wire_usage(usage, nation, releasable) -> dict:
     """The wire form of a stored usage_at_open or usage_at_close. Pure; never
-    raises. A stored status of not_declared goes out with no meters and that
-    status. Otherwise the meters are the known kinds present in the stored
-    meters, in the fixed order; with none present, count:rounds and
-    count:moves go out as malformed."""
+    raises. A stored status of not_declared, or of not_read, goes out with no
+    meters and that status; a not_read usage's stored reason is not sent. A
+    reader must not take a meter key that is absent as a zero. Otherwise the
+    meters are the known kinds present in the stored meters, in the fixed
+    order; with none present, count:rounds and count:moves go out as
+    malformed."""
     usage = usage if isinstance(usage, dict) else {}
     meters = usage.get("meters") if isinstance(usage.get("meters"), dict) else {}
     read_at = _wire_ns(usage.get("read_at_ns"))
     as_of = _wire_ns(usage.get("as_of_ns"))
-    if usage.get("status") == "not_declared":
+    if usage.get("status") in ("not_declared", "not_read"):
         return {"read_at_ns": read_at, "as_of_ns": as_of, "meters": {},
-                "status": "not_declared"}
+                "status": usage["status"]}
     present = [k for k in _METERS if k in meters] or ["count:rounds", "count:moves"]
     return {"read_at_ns": read_at, "as_of_ns": as_of,
             "meters": {k: _wire_meter(meters.get(k), nation, releasable)

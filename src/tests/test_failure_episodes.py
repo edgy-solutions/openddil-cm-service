@@ -1469,6 +1469,7 @@ def test_backfill_matches_live_emit_with_context(store, published):
 
 from usage_meters.loader import UsageMeters
 from metrics import cm_episode_usage_not_declared_total as _nd_counter
+from metrics import cm_episode_usage_not_read_total as _nr_counter
 
 _NR_STORE = {"status": "not_read", "reason": "store_error"}
 _NR_NO_READER = {"status": "not_read", "reason": "no_reader"}
@@ -1476,6 +1477,10 @@ _NR_NO_READER = {"status": "not_read", "reason": "no_reader"}
 
 def _counter_value(at, reason):
     return _nd_counter.labels(at=at, reason=reason)._value.get()
+
+
+def _nr_value(at, reason):
+    return _nr_counter.labels(at=at, reason=reason)._value.get()
 
 
 @pytest.fixture
@@ -1569,50 +1574,137 @@ def test_only_rounds_declared(declared, published):
         assert list(_emitted_usage(published, key)["meters"]) == ["count:rounds"]
 
 
-@pytest.mark.parametrize("how", ["not_listed", "none_listed", "unknown"])
-def test_nothing_declared(declared, published, how):
-    reason = {"not_listed": "variant_not_listed", "none_listed": "none_listed",
-              "unknown": "variant_unknown"}[how]
+def _no_meter_counts():
+    """Both counters, every reason, both ends."""
+    out = {}
+    for at in ("open", "close"):
+        for r in ("none_listed", "variant_not_listed", "variant_unknown"):
+            out[("not_declared", at, r)] = _counter_value(at, r)
+            out[("not_read", at, r)] = _nr_value(at, r)
+    return out
+
+
+def _no_meter_episode(declared, published, ctx, want_status, want_reason):
+    """Open and close with no meter kind to read, and check everything the
+    three reasons share. Returns the closed episode and the two wire forms."""
+    closed = _open_close(ctx)
+    now = closed["detected_at_ns"]
+    assert closed["usage_at_open"]["read_at_ns"] == now
+    assert closed["usage_at_open"]["as_of_ns"] == now
+    assert closed["usage_at_close"]["read_at_ns"] == closed["cleared_at_ns"]
+    assert closed["usage_at_close"]["as_of_ns"] == closed["cleared_at_ns"]
+    # The condition is still read at open; the store is not asked for a meter.
+    assert closed["condition_ref"]["windows"] == _STORE_RESULT["windows"]
+    assert declared["open"] == [()]
+    assert declared["close"] == []
+    assert sum(1 for l, _ in ctx.runs
+               if l == "freeze-condition-and-usage-at-open") == 1
+    assert sum(1 for l, _ in ctx.runs if l == "read-usage-at-close") == 1
+    wires = [_emitted_usage(published, k)
+             for k in ("usage_at_open", "usage_at_close")]
+    for stored, wire in zip(
+            (closed["usage_at_open"], closed["usage_at_close"]), wires):
+        # No meter key at all: a missing meter is not a zero.
+        assert stored["meters"] == {} and wire["meters"] == {}
+        assert stored["status"] == want_status
+        assert stored.get("reason") == want_reason
+        # The status goes out; the reason never does.
+        assert sorted(wire) == ["as_of_ns", "meters", "read_at_ns", "status"]
+        assert wire["status"] == want_status
+    return closed
+
+
+def test_a_variant_listed_with_no_meters_is_not_declared(declared, published):
     ctx = _store_ctx()
-    if how == "not_listed":
-        _declare(ctx, ("count:rounds",), variant="NO_SUCH_VARIANT")
-    elif how == "none_listed":
-        _declare(ctx, ())
-    else:
-        asset_cm.set_usage_meters(UsageMeters({"X": ("count:rounds",)}))
-        ctx._now_ns += 1
-    before_open = _counter_value("open", reason)
-    before_close = _counter_value("close", reason)
-    if how == "unknown":
-        # An episode whose frozen baseline id matches no loaded baseline.
-        orig = asset_cm._baseline_by_id
-        asset_cm._baseline_by_id = lambda bid: None
-    try:
-        closed = _open_close(ctx)
-    finally:
-        if how == "unknown":
-            asset_cm._baseline_by_id = orig
-    entry = closed
-    now = entry["detected_at_ns"]
-    assert entry["usage_at_open"] == {
+    _declare(ctx, ())
+    before = _no_meter_counts()
+    closed = _no_meter_episode(declared, published, ctx, "not_declared", None)
+    now = closed["detected_at_ns"]
+    assert closed["usage_at_open"] == {
         "read_at_ns": now, "as_of_ns": now, "meters": {},
         "status": "not_declared"}
-    assert list(entry["usage_at_open"]) == [
+    assert list(closed["usage_at_open"]) == [
         "read_at_ns", "as_of_ns", "meters", "status"]
-    assert entry["condition_ref"]["windows"] == _STORE_RESULT["windows"]
     assert closed["usage_at_close"] == {
         "read_at_ns": closed["cleared_at_ns"],
         "as_of_ns": closed["cleared_at_ns"], "meters": {},
         "status": "not_declared"}
-    assert declared["open"] == [()]
-    assert declared["close"] == []
-    assert _counter_value("open", reason) == before_open + 1
-    assert _counter_value("close", reason) == before_close + 1
-    assert sum(1 for l, _ in ctx.runs
-               if l == "freeze-condition-and-usage-at-open") == 1
-    assert sum(1 for l, _ in ctx.runs if l == "read-usage-at-close") == 1
-    wire = _emitted_usage(published, "usage_at_close")
-    assert wire["status"] == "not_declared" and wire["meters"] == {}
+    want = dict(before)
+    want[("not_declared", "open", "none_listed")] += 1
+    want[("not_declared", "close", "none_listed")] += 1
+    assert _no_meter_counts() == want
+
+
+def test_a_variant_the_file_does_not_list_is_not_read(declared, published):
+    """The file has entries, and none for this asset's variant. Nothing was
+    declared about it, so the record must not read as an empty declaration."""
+    ctx = _store_ctx()
+    _declare(ctx, ("count:rounds",), variant="NO_SUCH_VARIANT")
+    before = _no_meter_counts()
+    closed = _no_meter_episode(
+        declared, published, ctx, "not_read", "variant_not_listed")
+    now = closed["detected_at_ns"]
+    assert closed["usage_at_open"] == {
+        "read_at_ns": now, "as_of_ns": now, "meters": {},
+        "status": "not_read", "reason": "variant_not_listed"}
+    assert list(closed["usage_at_open"]) == [
+        "read_at_ns", "as_of_ns", "meters", "status", "reason"]
+    assert closed["usage_at_close"] == {
+        "read_at_ns": closed["cleared_at_ns"],
+        "as_of_ns": closed["cleared_at_ns"], "meters": {},
+        "status": "not_read", "reason": "variant_not_listed"}
+    want = dict(before)
+    want[("not_read", "open", "variant_not_listed")] += 1
+    want[("not_read", "close", "variant_not_listed")] += 1
+    assert _no_meter_counts() == want
+
+
+def test_an_episode_whose_baseline_is_not_held_is_not_read(
+        declared, published, monkeypatch):
+    """The episode's frozen baseline id matches no loaded baseline, so its
+    variant is not known."""
+    ctx = _store_ctx()
+    asset_cm.set_usage_meters(UsageMeters({"X": ("count:rounds",)}))
+    before = _no_meter_counts()
+    real = asset_cm._baseline_by_id
+    frozen = ctx._state["am_state"]["baseline_id"]
+    asked = []
+
+    def by_id(bid):
+        asked.append(bid)
+        return None
+
+    monkeypatch.setattr(asset_cm, "_declared_meters",
+                        _with_lookup(asset_cm._declared_meters, by_id))
+    closed = _no_meter_episode(
+        declared, published, ctx, "not_read", "variant_unknown")
+    assert asked == [frozen, frozen]       # once at open, once at close
+    assert real(frozen) is not None        # only the meters lookup missed
+    now = closed["detected_at_ns"]
+    assert closed["usage_at_open"] == {
+        "read_at_ns": now, "as_of_ns": now, "meters": {},
+        "status": "not_read", "reason": "variant_unknown"}
+    assert closed["usage_at_close"] == {
+        "read_at_ns": closed["cleared_at_ns"],
+        "as_of_ns": closed["cleared_at_ns"], "meters": {},
+        "status": "not_read", "reason": "variant_unknown"}
+    want = dict(before)
+    want[("not_read", "open", "variant_unknown")] += 1
+    want[("not_read", "close", "variant_unknown")] += 1
+    assert _no_meter_counts() == want
+
+
+def _with_lookup(fn, by_id):
+    """fn with the module's baseline lookup swapped for by_id while it runs,
+    so the rest of the handler keeps the real lookup."""
+    def wrapped(baseline_id):
+        real = asset_cm._baseline_by_id
+        asset_cm._baseline_by_id = by_id
+        try:
+            return fn(baseline_id)
+        finally:
+            asset_cm._baseline_by_id = real
+    return wrapped
 
 
 def test_emitting_declared_has_no_reader(declared, published):
@@ -1630,12 +1722,8 @@ def test_emitting_declared_has_no_reader(declared, published):
         assert meters["duration:emitting"] == _NR_NO_READER
 
 
-_ND_REASONS = ("none_listed", "variant_not_listed", "variant_unknown")
-
-
 def _nd_counts():
-    return {(at, r): _counter_value(at, r)
-            for at in ("open", "close") for r in _ND_REASONS}
+    return _no_meter_counts()
 
 
 def test_only_emitting_declared_reads_no_meter_and_is_not_not_declared(
@@ -1659,23 +1747,31 @@ def test_only_emitting_declared_reads_no_meter_and_is_not_not_declared(
     assert _nd_counts() == before
 
 
-def test_nothing_declared_warns_once_at_each_end_with_the_reason(
-        declared, caplog):
+@pytest.mark.parametrize("how, status, reason", [
+    ("none_listed", "not_declared", "none_listed"),
+    ("not_listed", "not_read", "variant_not_listed"),
+])
+def test_no_meters_warns_once_at_each_end_with_status_and_reason(
+        declared, caplog, how, status, reason):
     import logging
     ctx = _store_ctx()
-    _declare(ctx, ())
+    if how == "none_listed":
+        _declare(ctx, ())
+    else:
+        _declare(ctx, ("count:rounds",), variant="NO_SUCH_VARIANT")
     with caplog.at_level(logging.WARNING, logger="cm_service.asset_cm"):
         _open_close(ctx)
-    lines = [r.getMessage() for r in caplog.records
-             if r.name == "cm_service.asset_cm"
-             and r.getMessage().startswith("episode_usage_not_declared")]
-    assert lines == [
-        f"episode_usage_not_declared asset_id={ASSET} at=open "
-        "reason=none_listed",
-        f"episode_usage_not_declared asset_id={ASSET} at=close "
-        "reason=none_listed"]
-    assert all(r.levelno == logging.WARNING for r in caplog.records
-               if r.getMessage().startswith("episode_usage_not_declared"))
+    records = [r for r in caplog.records
+               if r.name == "cm_service.asset_cm"
+               and r.getMessage().startswith("episode_usage_not_")]
+    assert [r.getMessage() for r in records] == [
+        f"episode_usage_{status} asset_id={ASSET} at=open reason={reason}",
+        f"episode_usage_{status} asset_id={ASSET} at=close reason={reason}"]
+    assert all(r.levelno == logging.WARNING for r in records)
+    # The lines name the reason and never a variant: not the asset's, and
+    # not one from the file.
+    for name in (_variant_of(ctx), "NO_SUCH_VARIANT"):
+        assert not any(name in r.getMessage() for r in caplog.records)
 
 
 def test_declared_kinds_do_not_warn(declared, caplog):
@@ -1685,7 +1781,7 @@ def test_declared_kinds_do_not_warn(declared, caplog):
     with caplog.at_level(logging.WARNING, logger="cm_service.asset_cm"):
         _open_close(ctx)
     assert not [r for r in caplog.records
-                if r.getMessage().startswith("episode_usage_not_declared")]
+                if r.getMessage().startswith("episode_usage_not_")]
 
 
 @pytest.mark.parametrize("at_close, want", [
@@ -1792,6 +1888,44 @@ def test_wire_not_declared_form():
                           "read_at_ns": "y"}, "ATL", ["BDR"])
     assert junk == {"read_at_ns": 0, "as_of_ns": 0, "meters": {},
                     "status": "not_declared"}
+
+
+@pytest.mark.parametrize("reason", [
+    "variant_unknown", "variant_not_listed", "", None, 7])
+def test_wire_not_read_form_sends_the_status_and_never_the_reason(reason):
+    u = _stored_usage(status="not_read", reason=reason)
+    w = fe.wire_usage(u, "ATL", ["BDR"])
+    assert w == {"read_at_ns": 5, "as_of_ns": 4, "meters": {},
+                 "status": "not_read"}
+    assert list(w) == ["read_at_ns", "as_of_ns", "meters", "status"]
+
+
+def test_wire_not_read_usage_is_not_the_malformed_meters():
+    """A stored usage with no status and no known meter still goes out as
+    two malformed meters; only the stored status makes the difference."""
+    with_status = fe.wire_usage(
+        {"read_at_ns": 5, "as_of_ns": 4, "meters": {}, "status": "not_read",
+         "reason": "variant_unknown"}, "ATL", ["BDR"])
+    without = fe.wire_usage(
+        {"read_at_ns": 5, "as_of_ns": 4, "meters": {}}, "ATL", ["BDR"])
+    assert with_status["meters"] == {} and "status" not in without
+    assert sorted(without["meters"]) == ["count:moves", "count:rounds"]
+
+
+def test_record_with_not_read_usage_is_clean_and_carries_no_reason(published):
+    ep = _episode(
+        usage_at_open=_stored_usage(status="not_read",
+                                    reason="variant_unknown"),
+        usage_at_close=_stored_usage(status="not_read",
+                                     reason="variant_not_listed"))
+    value, refusal = fe.build_record(ASSET, LABELS, TIER, ep)
+    assert refusal is None
+    obj = json.loads(value)
+    for key in ("usage_at_open", "usage_at_close"):
+        assert obj[key]["status"] == "not_read" and obj[key]["meters"] == {}
+        assert "reason" not in obj[key]
+    assert b"variant_" not in value
+    assert fe.withheld_parts(LABELS, ep) == []
 
 
 def test_wire_partial_keys_and_unknown_key_left_out():
