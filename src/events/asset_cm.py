@@ -1074,6 +1074,13 @@ async def _freeze_condition_and_usage(
     can delay the open: it is bounded (store_read.OPEN_CONTEXT_BUDGET_SECONDS
     plus the close), about twelve seconds at most. With no store configured
     nothing is frozen and both fields stay None.
+
+    Which meters are read is decided inside the journaled step, from the
+    declarations for the variant of the episode's frozen baseline. Only the
+    declared kinds are read. A declared kind with no reader is recorded as
+    not_read with reason no_reader. With no kind declared the usage is
+    recorded with status not_declared and no meter, never a zero. With no
+    declarations installed, count:rounds and count:moves are read.
     """
     entry = record.episode_context[discrepancy_id]
     if not store_configured():
@@ -1142,9 +1149,14 @@ async def _read_usage_at_close(
 ) -> None:
     """ADR-0051 §3: read the asset's usage as an episode closes.
 
-    The same two meters as at open, read once as of the close time. One read
-    attempt, journaled, and never a reason to refuse or fail a close: a
-    failure is recorded as not_read and the episode closes anyway. The read
+    The meters declared for the variant of the episode's frozen baseline,
+    chosen as at open and inside the journaled step, read once as of the
+    close time. When no declared kind has a reader the store is not asked.
+    The declarations are read when the step runs, so a set that changed
+    between the open and the close gives the two readings different kinds.
+    One read attempt, journaled, and never a reason to refuse or fail a
+    close: a failure is recorded as not_read and the episode closes anyway.
+    The read
     can delay the close: it is bounded (store_read.OPEN_CONTEXT_BUDGET_SECONDS
     plus the close), about twelve seconds at most. With no store configured
     nothing is read and usage_at_close stays None.

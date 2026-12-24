@@ -1,6 +1,7 @@
 """Usage-meter declarations: the loader and its installation at start."""
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -68,6 +69,7 @@ def _doc(variants_block: str, head: str = "schema_version: 1\n") -> str:
 
 BAD = {
     "not_yaml": "a: [unclosed\n",
+    "not_yaml_carrying_text": f"{MARK}: [{MARK}\n{MARK}: }}\n",
     "repeated_top_key": ("schema_version: 1\nschema_version: 1\n"
                          "variants: {}\n"),
     "repeated_variant": ("schema_version: 1\nvariants:\n  A:\n    meters: []\n"
@@ -94,6 +96,8 @@ BAD = {
                                 f"    {MARK}: 1\n"),
     "meters_not_list": (f"schema_version: 1\nvariants:\n  A:\n"
                         f"    meters: {MARK}\n"),
+    "meters_mapping": ("schema_version: 1\nvariants:\n  A:\n"
+                       "    meters: {'count:rounds': 1}\n"),
     "meters_unknown_kind": (f"schema_version: 1\nvariants:\n  A:\n"
                             f"    meters: ['count:rounds', '{MARK}']\n"),
     "meters_item_not_string": ("schema_version: 1\nvariants:\n  A:\n"
@@ -174,6 +178,57 @@ def test_unreadable_file(tmp_path):
         path.chmod(0o600)
     assert "cannot be read" in str(ei.value)
     assert str(tmp_path) not in str(ei.value)
+
+
+# -- the shipped declarations -------------------------------------------------
+
+CONTRACT_COPY = Path(__file__).resolve().parent / "golden" / "contract"
+CONTRACT_COPY_SHA256 = (
+    "91aea62e052a19af8c3a03e7483e9f036ec55da544a5dde191932b6389d92123")
+REAL_BASELINES_DIR = (
+    Path(__file__).resolve().parents[3] / "openddil-contracts" / "baselines")
+
+
+def test_contract_copy_is_the_pinned_bytes():
+    """The file under golden/contract is a byte copy of the declarations
+    file in the contracts repository. The hash pins the copy: a change to
+    either side has to be made here on purpose."""
+    raw = (CONTRACT_COPY / FILE_NAME).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == CONTRACT_COPY_SHA256
+
+
+def test_contract_copy_loads_and_declares_today_s_two_meters():
+    """This loader takes the shipped file, and for every variant in it the
+    kinds are the two the service reads with no declarations installed."""
+    um = load(CONTRACT_COPY)
+    assert um.variants()
+    for variant in um.variants():
+        assert um.meters_for(variant) == asset_cm._METER_KEYS, variant
+        assert set(um.meters_for(variant)) <= set(asset_cm.READABLE_METERS)
+
+
+def test_contract_copy_lists_exactly_the_variants_with_a_baseline():
+    from baselines.loader import make_registry
+    registry = make_registry(REAL_BASELINES_DIR)
+    um = load(CONTRACT_COPY)
+    assert list(um.variants()) == sorted(registry.all_variants())
+
+
+def test_contract_copy_installed_changes_no_baseline_s_meters(restore_state):
+    """With the shipped file installed, every baseline's episode is read for
+    the same kinds as with nothing installed."""
+    from baselines.loader import make_registry
+    registry = make_registry(REAL_BASELINES_DIR)
+    asset_cm.set_baseline_registry(registry)
+    try:
+        ids = [registry.get(v).baseline_id for v in registry.all_variants()]
+        assert ids
+        before = [asset_cm._declared_meters(i) for i in ids]
+        asset_cm.set_usage_meters(load(CONTRACT_COPY))
+        after = [asset_cm._declared_meters(i) for i in ids]
+    finally:
+        asset_cm.set_baseline_registry(None)
+    assert after == before == [(asset_cm._METER_KEYS, "")] * len(ids)
 
 
 # -- installation at start ---------------------------------------------------

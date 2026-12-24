@@ -246,10 +246,11 @@ async def read_open_context(
     "meters": {kind: m, ...}} with exactly the kinds asked for, in that
     order, where a part is copied, no_row or too_large and a meter is read.
     With no kinds, windows and latest are still read and "meters" is {}.
-    All statements run in one read-only repeatable-read transaction. Errors propagate (connect, timeout, SQL, a JSON column that
-    does not parse): the caller turns them into a not-read marker. The whole
-    read is bounded by OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a
-    timeout like any other error.
+    All statements run in one read-only repeatable-read transaction. Errors
+    propagate (connect, timeout, SQL, a JSON column that does not parse):
+    the caller turns them into a not-read marker. The whole read is bounded
+    by OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a timeout like any
+    other error.
     """
     kinds = _check_meters(meters)
     return await asyncio.wait_for(
@@ -316,8 +317,8 @@ async def read_usage(
     Returns {"meters": {kind: m, ...}} with exactly the kinds asked for, in
     that order, each m as in read_open_context. With no kinds nothing is read
     and no connection is opened: {"meters": {}}. Otherwise the meters are
-    read in one read-only repeatable-read transaction. Errors propagate: the caller turns them into
-    a not-read marker. The whole read is bounded by
+    read in one read-only repeatable-read transaction. Errors propagate: the
+    caller turns them into a not-read marker. The whole read is bounded by
     OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a timeout like any
     other error.
     """

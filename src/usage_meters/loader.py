@@ -17,13 +17,10 @@ path, because both can hold things that do not belong in a log.
 """
 from __future__ import annotations
 
-import logging
 import stat
 from pathlib import Path
 
 import yaml
-
-logger = logging.getLogger("cm_service.usage_meters")
 
 FILE_NAME = "usage_meters.yaml"
 

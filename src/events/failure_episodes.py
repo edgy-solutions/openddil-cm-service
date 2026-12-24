@@ -154,8 +154,7 @@ def wire_usage(usage, nation, releasable) -> dict:
     raises. A stored status of not_declared goes out with no meters and that
     status. Otherwise the meters are the known kinds present in the stored
     meters, in the fixed order; with none present, count:rounds and
-    count:moves go out
-    as malformed."""
+    count:moves go out as malformed."""
     usage = usage if isinstance(usage, dict) else {}
     meters = usage.get("meters") if isinstance(usage.get("meters"), dict) else {}
     read_at = _wire_ns(usage.get("read_at_ns"))

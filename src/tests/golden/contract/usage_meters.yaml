@@ -1,0 +1,72 @@
+# =============================================================================
+# Usage meters: the usage counts each platform variant declares (ADR-0051 §3)
+# =============================================================================
+# STATUS: PROVISIONAL. Nothing reads this file yet.
+#
+# Each entry below is the two meters that are read for every asset today,
+# declared for each variant that has a baseline in baselines/. A service that
+# starts reading this file therefore records what it recorded without it.
+#
+# Which meter a variant wears by is the project owner's to say, and it is not
+# said here. An entry is not a claim that the variant fires rounds, or that
+# moves wear it.
+#
+# WHAT A METER IS
+#   A failure rate needs a denominator, and the right one depends on the
+#   variant (ADR-0051 §3). A meter is a count or a duration per asset. A
+#   failure episode stores the value of each meter its variant declares, once
+#   when the episode opens and once when it closes. A rate is computed when it
+#   is read, from those stored values, and is never stored itself.
+#
+# METER KINDS
+#   The set is closed. Adding a kind is an amendment to ADR-0051, never a
+#   local extension.
+#
+#   count:rounds       Rounds launched by the asset.
+#   count:moves        Times the asset's posture changed to moving. Today this
+#                      is counted from rows that a tier keeps for a fixed
+#                      time, so the value covers that time and not the
+#                      asset's life.
+#   duration:emitting  Time the asset spent emitting. Nothing accumulates this
+#                      yet (ADR-0051 §3), so no variant declares it here.
+#
+# RULES FOR A READER
+#   - It reads only the meters its variant declares.
+#   - A variant that is not listed, or that lists no meter, has no declared
+#     meter. The episode says `not_declared`. It never carries a zero for a
+#     meter that was not declared.
+#   - A declared kind the reader cannot read is recorded as not read, with
+#     the reason. It is never recorded as zero.
+#   - It takes the whole file or none of it. A key it does not know, a kind
+#     that is not listed above, a kind listed twice or a repeated key is a
+#     reason to refuse the file, not to skip the entry.
+#
+# ONE FILE, NO MERGE
+#   A deployment that declares its own variants supplies its own copy of this
+#   file in place of this one, beside its own enumeration files. A reader
+#   never merges two copies, so the copy repeats every entry it keeps.
+#
+# KEYS
+#   A key under `variants` is a platform variant spelled exactly as a
+#   baseline's `platform_variant` field spells it. The comparison is exact:
+#   no case folding and no trimming.
+# =============================================================================
+schema_version: 1
+
+variants:
+  F-35A-Block4:
+    meters:
+      - "count:rounds"
+      - "count:moves"
+  M1A2-SEPv3:
+    meters:
+      - "count:rounds"
+      - "count:moves"
+  MRAD_Sensor:
+    meters:
+      - "count:rounds"
+      - "count:moves"
+  UH-60M:
+    meters:
+      - "count:rounds"
+      - "count:moves"
