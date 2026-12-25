@@ -984,10 +984,13 @@ def test_malformed_part_is_malformed_for_that_part_only(bad):
 @pytest.mark.parametrize("over", [{"value": -1}, {"value": True},
                                   {"value": "4"}, {"status": "weird"},
                                   {"source_labels": "x"}, {"more_labels": 0}])
-def test_malformed_meter_is_malformed_for_that_meter_only(over):
-    obj = json.loads(_build(_with_context(usage=_mut_usage(**over))))
-    assert obj["usage_at_open"]["meters"]["count:rounds"] == _MAL
-    assert obj["usage_at_open"]["meters"]["count:moves"]["status"] == "read"
+@pytest.mark.parametrize("key", ["usage_at_open", "usage_at_close"])
+def test_malformed_meter_is_malformed_for_that_meter_only(over, key):
+    ep = _with_context(usage=_mut_usage(**over))
+    ep["usage_at_close"] = copy.deepcopy(ep["usage_at_open"])
+    obj = json.loads(_build(ep))
+    assert obj[key]["meters"]["count:rounds"] == _MAL
+    assert obj[key]["meters"]["count:moves"]["status"] == "read"
     assert obj["condition_ref"]["windows"]["status"] == "copied"
 
 
@@ -1169,6 +1172,121 @@ def test_withheld_parts_order_and_counter(published, caplog):
     assert "CCC" not in line[0]
 
 
+# -- usage read when the episode closed (ADR-0051 section 3) ---------------
+
+CLOSE_GOLDEN = (Path(__file__).parent / "golden"
+                / "failure_episode_record_with_close_usage.json")
+STORED_USAGE_CLOSE = {
+    "read_at_ns": 1700000200500000000,
+    "as_of_ns": 1700000200000000000,
+    "meters": {
+        "count:rounds": {"status": "read", "value": 52,
+                         "source_labels": [dict(_LBL)], "more_labels": False},
+        "count:moves": {"status": "read", "value": 5,
+                        "source_labels": [dict(_LBL)], "more_labels": False}},
+}
+
+
+def _with_close(close=None, **over):
+    return _with_context(
+        usage_at_close=copy.deepcopy(
+            STORED_USAGE_CLOSE if close is None else close), **over)
+
+
+def _close_meters(ep, labels=LABELS):
+    return json.loads(_build(ep, labels))["usage_at_close"]["meters"]
+
+
+def _close_usage(**over):
+    u = copy.deepcopy(STORED_USAGE_CLOSE)
+    u["meters"]["count:rounds"].update(over)
+    return u
+
+
+def test_close_usage_wire_form():
+    value = _build(_with_close())
+    _assert_clean(value)
+    assert json.loads(value)["usage_at_close"] == {
+        "read_at_ns": 1700000200500000000, "as_of_ns": 1700000200000000000,
+        "meters": {"count:rounds": {"status": "read", "value": 52},
+                   "count:moves": {"status": "read", "value": 5}}}
+
+
+def test_close_usage_contract_file():
+    assert _build(_with_close()) == CLOSE_GOLDEN.read_bytes()
+
+
+def test_no_close_usage_means_no_key_and_the_same_bytes():
+    assert b"usage_at_close" not in _build(_with_context())
+    assert _build(_with_context(usage_at_close=None)) == CONTEXT_GOLDEN.read_bytes()
+    assert _build(_episode(usage_at_close=None)) == GOLDEN.read_bytes()
+
+
+@pytest.mark.parametrize("label", [
+    {"originator_nation": "CCC", "releasable_to": ["BDR"]},
+    {"originator_nation": "ATL", "releasable_to": ["BDR", "DDD"]},
+    {"originator_nation": "ATL", "releasable_to": []},
+    {"originator_nation": "atl", "releasable_to": ["BDR"]},
+])
+def test_close_meter_label_differs_is_withheld_with_reason(label):
+    ep = _with_close(close=_close_usage(source_labels=[dict(label)]))
+    value = _build(ep)
+    _assert_clean(value)
+    meters = _close_meters(ep)
+    assert meters["count:rounds"] == _WITHHELD
+    assert meters["count:moves"] == {"status": "read", "value": 5}
+    assert fe.withheld_parts(LABELS, ep) == ["usage_at_close.count:rounds"]
+
+
+@pytest.mark.parametrize("src", [
+    {"originator_nation": "ATL", "releasable_to": None},
+    {"originator_nation": "ATL"},
+])
+def test_close_undeclared_source_row_is_never_released(src):
+    ep = _with_close(close=_close_usage(source_labels=[dict(src)]))
+    assert _close_meters(ep, _NO_FURTHER)["count:rounds"] == _WITHHELD
+
+
+def test_close_not_read_meter_passes_as_not_read():
+    close = copy.deepcopy(STORED_USAGE_CLOSE)
+    close["meters"]["count:rounds"] = {"status": "not_read",
+                                       "reason": "store_error"}
+    ep = _with_close(close=close)
+    assert _close_meters(ep)["count:rounds"] == {
+        "status": "not_read", "reason": "store_error"}
+    assert fe.withheld_parts(LABELS, ep) == []
+
+
+@pytest.mark.parametrize("over", [{"value": -1}, {"value": True},
+                                  {"status": "weird"}])
+def test_close_bad_meter_is_malformed(over):
+    meters = _close_meters(_with_close(close=_close_usage(**over)))
+    assert meters["count:rounds"] == _MAL
+    assert meters["count:moves"]["status"] == "read"
+
+
+@pytest.mark.parametrize("junk", [[], "s", 5, {}, {"meters": []}])
+def test_close_malformed_whole_value_never_raises(junk):
+    obj = json.loads(_build(_episode(usage_at_close=junk)))
+    assert obj["usage_at_close"]["meters"]["count:moves"] == _MAL
+    assert obj["usage_at_close"]["meters"]["count:rounds"] == _MAL
+    assert obj["usage_at_close"]["read_at_ns"] == 0
+    assert obj["usage_at_close"]["as_of_ns"] == 0
+
+
+def test_withheld_parts_names_close_meters_after_the_open_names():
+    other = [{"originator_nation": "CCC", "releasable_to": []}]
+    usage = _mut_usage(source_labels=other)
+    usage["meters"]["count:moves"]["source_labels"] = other
+    close = copy.deepcopy(STORED_USAGE_CLOSE)
+    close["meters"]["count:rounds"]["source_labels"] = other
+    close["meters"]["count:moves"]["source_labels"] = other
+    ep = _with_close(close=close, usage=usage)
+    assert fe.withheld_parts(LABELS, ep) == [
+        "usage_at_open.count:rounds", "usage_at_open.count:moves",
+        "usage_at_close.count:rounds", "usage_at_close.count:moves"]
+
+
 # -- the open path ----------------------------------------------------------
 
 _STORE_RESULT = {
@@ -1197,7 +1315,14 @@ def store(monkeypatch):
             raise box["error"]
         return copy.deepcopy(box["result"])
 
+    async def no_close_read(dsn, asset_id, as_of_ns):
+        # These tests are about the open. The close read gets a refusal
+        # here, so no test in this file reaches a real driver or a name
+        # lookup; test_asset_cm.py covers the close read with its own fake.
+        raise OSError("no store in this test")
+
     monkeypatch.setattr(asset_cm, "read_open_context", fake)
+    monkeypatch.setattr(asset_cm, "read_usage", no_close_read)
     yield calls, box
     asset_cm.set_store_dsn(None)
 

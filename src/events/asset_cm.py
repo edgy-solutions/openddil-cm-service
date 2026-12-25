@@ -65,12 +65,14 @@ from as_maintained.store_read import (
     read_maintained_history,
     read_manual_discrepancies,
     read_open_context,
+    read_usage,
 )
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
 from events import failure_episodes as fe
 from metrics import (
     cm_episode_context_read_total,
+    cm_episode_usage_close_read_total,
     cm_failure_episode_part_withheld_total,
     cm_failure_episode_withheld_total,
 )
@@ -260,6 +262,8 @@ async def apply_cm_event(ctx: restate.ObjectContext, event: bytes) -> None:
     _apply_event_to_record(record, event, now_ns)
     for discrepancy_id in sorted(set(record.episode_context) - context_before):
         await _freeze_condition_and_usage(ctx, record, discrepancy_id, now_ns)
+    for closed in record.closed_episodes[closed_before:]:
+        await _read_usage_at_close(ctx, record, closed, now_ns)
     record = _reanalyze(record, now_ns=now_ns)
 
     await _persist_and_emit_transitions(ctx, record, now_ns)
@@ -1070,6 +1074,51 @@ async def _freeze_condition_and_usage(
     for part, value in parts:
         cm_episode_context_read_total.labels(
             part=part, status=value.get("status", "")).inc()
+
+
+async def _read_usage_at_close(
+    ctx: restate.ObjectContext,
+    record: AsMaintainedRecord,
+    closed: ClosedEpisodeRecord,
+    now_ns: int,
+) -> None:
+    """ADR-0051 §3: read the asset's usage as an episode closes.
+
+    The same two meters as at open, read once as of the close time. One read
+    attempt, journaled, and never a reason to refuse or fail a close: a
+    failure is recorded as not_read and the episode closes anyway. The read
+    can delay the close: it is bounded (store_read.OPEN_CONTEXT_BUDGET_SECONDS
+    plus the close), about twelve seconds at most. With no store configured
+    nothing is read and usage_at_close stays None.
+    """
+    if not store_configured():
+        return
+    dsn = _store_dsn
+    asset_id = record.asset_id
+    as_of_ns = closed.cleared_at_ns
+
+    async def _read() -> dict:
+        try:
+            return await read_usage(dsn, asset_id, as_of_ns)
+        except Exception as exc:
+            # Class name only: a driver message can carry connection details.
+            logger.warning(
+                "episode_usage_close_read_failed asset_id=%s error=%s",
+                asset_id, type(exc).__name__,
+            )
+            return {
+                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in _METER_KEYS},
+            }
+
+    result = await ctx.run("read-usage-at-close", _read)
+    closed.usage_at_close = {
+        "read_at_ns": now_ns,
+        "as_of_ns": as_of_ns,
+        "meters": result["meters"],
+    }
+    for k in _METER_KEYS:
+        cm_episode_usage_close_read_total.labels(
+            meter=k, status=result["meters"][k].get("status", "")).inc()
 
 
 async def _emit_failure_episode(

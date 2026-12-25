@@ -1088,6 +1088,7 @@ def store_dsn(monkeypatch):
         raise OSError("no store in this test")
 
     monkeypatch.setattr(asset_cm, "read_open_context", no_open_read)
+    monkeypatch.setattr(asset_cm, "read_usage", no_open_read)   # the close read
     asset_cm.set_store_dsn(_FAKE_DSN)
     yield
     asset_cm.set_store_dsn(None)
@@ -2400,3 +2401,274 @@ def test_open_context_bad_json_propagates(monkeypatch):
     with pytest.raises(ValueError):
         _read_open(monkeypatch, conn)
     assert conn.closed
+
+
+# ---------------------------------------------------------------------------
+# ADR-0051 section 3: usage read as an episode closes.
+# ---------------------------------------------------------------------------
+
+_CLOSE_DSN = "postgresql://u:p@store.invalid/db"
+_CLOSE_LBL = {"originator_nation": "ATL", "releasable_to": ["BDR"]}
+_CLOSE_RESULT = {"meters": {
+    "count:rounds": {"status": "read", "value": 52,
+                     "source_labels": [dict(_CLOSE_LBL)], "more_labels": False},
+    "count:moves": {"status": "read", "value": 5,
+                    "source_labels": [dict(_CLOSE_LBL)], "more_labels": False}}}
+
+
+@pytest.fixture
+def close_store(monkeypatch):
+    monkeypatch.delenv("PGHOST", raising=False)
+    calls: list[tuple] = []
+    box = {"error": None}
+
+    async def fake_usage(dsn, asset_id, as_of_ns):
+        calls.append((dsn, asset_id, as_of_ns))
+        if box["error"] is not None:
+            raise box["error"]
+        return json.loads(json.dumps(_CLOSE_RESULT))
+
+    async def fake_open(dsn, asset_id, as_of_ns):
+        nr = {"status": "not_read", "reason": "store_error"}
+        return {"windows": dict(nr), "latest": dict(nr),
+                "meters": {"count:rounds": dict(nr), "count:moves": dict(nr)}}
+
+    monkeypatch.setattr(asset_cm, "read_usage", fake_usage)
+    monkeypatch.setattr(asset_cm, "read_open_context", fake_open)
+    yield calls, box
+    asset_cm.set_store_dsn(None)
+
+
+def _close_ctx(store_on=True):
+    asset_cm.set_store_dsn(None)    # observe reads the store when one is set
+    ctx = StubCtx(key="asset-c-1", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict(asset_id="asset-c-1")))
+    ctx._state["am_state"].update(
+        originator_nation="ATL", releasable_to=["BDR"],
+        edge_id="edge-a", region_id="region-a")
+    if store_on:
+        asset_cm.set_store_dsn(_CLOSE_DSN)
+    return ctx
+
+
+def _open_ep(ctx):
+    asyncio.run(apply_cm_event(ctx, _episode_cm_event(
+        event_id="e1", recorded_by="op", source="operator_report",
+        component="tr_module", fault_code="F-1234")))
+
+
+def _resolve(ctx, **extra):
+    ev = _resolve_cm_event()
+    ev.update(extra)
+    asyncio.run(apply_cm_event(ctx, ev))
+
+
+def _episodes(published):
+    return [p for p in published if p[0] == "failure-episodes"]
+
+
+def test_resolve_reads_usage_at_close_once(
+        close_store, install_registry_and_publisher):
+    calls, _ = close_store
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    ctx._now_ns += 60 * 10**9
+    _resolve(ctx)
+    assert calls == [(_CLOSE_DSN, "asset-c-1", ctx._now_ns)]
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["usage_at_close"] == {
+        "read_at_ns": ctx._now_ns, "as_of_ns": closed["cleared_at_ns"],
+        "meters": _CLOSE_RESULT["meters"]}
+    assert closed["cleared_at_ns"] == ctx._now_ns
+    assert any(l == "read-usage-at-close" for l, _ in ctx.runs)
+    (rec,) = _episodes(install_registry_and_publisher)
+    assert json.loads(rec[2])["usage_at_close"]["meters"]["count:rounds"] == {
+        "status": "read", "value": 52}
+
+
+def test_resolve_with_recorded_at_reads_as_of_that_time(close_store):
+    calls, _ = close_store
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    ctx._now_ns += 60 * 10**9
+    _resolve(ctx, recordedAt="2023-11-14T22:15:00Z")
+    as_of = 1_700_000_100_000_000_000
+    assert as_of != ctx._now_ns
+    assert calls == [(_CLOSE_DSN, "asset-c-1", as_of)]
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["usage_at_close"]["as_of_ns"] == as_of
+    assert closed["usage_at_close"]["read_at_ns"] == ctx._now_ns
+
+
+def test_close_recorded_before_the_open_is_read_as_of_the_recorded_time(
+        close_store, install_registry_and_publisher):
+    # A close event may carry a recorded time earlier than the episode's
+    # open. Nothing compares the two times: the meters are read as of the
+    # recorded time, and the record goes out with a close reading that is as
+    # of a time before its open reading.
+    calls, _ = close_store
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    opened_ns = ctx._now_ns
+    ctx._now_ns += 60 * 10**9
+    _resolve(ctx, recordedAt="2023-11-14T22:15:00Z")
+    as_of = 1_700_000_100_000_000_000
+    assert as_of < opened_ns
+    assert calls == [(_CLOSE_DSN, "asset-c-1", as_of)]
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["detected_at_ns"] == opened_ns
+    assert closed["cleared_at_ns"] == as_of
+    assert closed["usage_at_open"]["as_of_ns"] == opened_ns
+    assert closed["usage_at_close"]["as_of_ns"] == as_of
+    assert closed["usage_at_close"]["meters"] == _CLOSE_RESULT["meters"]
+    (rec,) = _episodes(install_registry_and_publisher)
+    wire = json.loads(rec[2])
+    assert wire["usage_at_open"]["as_of_ns"] == opened_ns
+    assert wire["usage_at_close"]["as_of_ns"] == as_of
+    assert wire["usage_at_close"]["meters"]["count:rounds"] == {
+        "status": "read", "value": 52}
+
+
+def test_no_store_never_reads_usage_at_close(
+        close_store, install_registry_and_publisher):
+    calls, _ = close_store
+    ctx = _close_ctx(store_on=False)
+    asset_cm.set_store_dsn(None)
+    _open_ep(ctx)
+    _resolve(ctx)
+    assert calls == []
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["usage_at_close"] is None
+    (rec,) = _episodes(install_registry_and_publisher)
+    assert b"usage_at_close" not in rec[2]
+
+
+def test_failed_usage_read_closes_anyway_and_logs_class_only(
+        close_store, install_registry_and_publisher, caplog):
+    calls, box = close_store
+    box["error"] = RuntimeError("password=hunter2 host=db.internal")
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    with caplog.at_level("WARNING"):
+        _resolve(ctx)
+    nr = {"status": "not_read", "reason": "store_error"}
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["usage_at_close"]["meters"] == {
+        "count:rounds": nr, "count:moves": nr}
+    assert ctx._state["am_state"]["manual_discrepancies"] == []
+    (rec,) = _episodes(install_registry_and_publisher)
+    assert json.loads(rec[2])["usage_at_close"]["meters"]["count:moves"] == nr
+    assert "episode_usage_close_read_failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "hunter2" not in caplog.text and "db.internal" not in caplog.text
+    assert len(calls) == 1
+
+
+def test_resolve_without_context_entry_still_reads_usage_at_close(close_store):
+    calls, _ = close_store
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    ctx._state["am_state"]["episode_context"] = {}
+    ctx._now_ns += 60 * 10**9
+    _resolve(ctx)
+    assert len(calls) == 1
+    (closed,) = ctx._state["am_state"]["closed_episodes"]
+    assert closed["usage_at_open"] is None
+    assert closed["usage_at_close"]["meters"] == _CLOSE_RESULT["meters"]
+
+
+def test_resolve_with_no_open_episode_reads_no_usage(close_store):
+    calls, _ = close_store
+    ctx = _close_ctx()
+    _resolve(ctx)
+    assert calls == []
+    assert ctx._state["am_state"]["closed_episodes"] == []
+
+
+def test_usage_at_close_round_trips_and_old_state_decodes_none():
+    usage = {"read_at_ns": 5, "as_of_ns": 4, "meters": _CLOSE_RESULT["meters"]}
+    closed = asset_cm._closed_from_dict(
+        {"discrepancy_id": "d", "usage_at_close": usage})
+    assert closed.usage_at_close == usage
+    assert dataclasses.asdict(closed)["usage_at_close"] == usage
+    old = {k: v for k, v in dataclasses.asdict(closed).items()
+           if k != "usage_at_close"}
+    assert asset_cm._closed_from_dict(old).usage_at_close is None
+
+
+def _read_usage_with(monkeypatch, conn, as_of_ns=1_700_000_100_123_456_789):
+    from as_maintained import store_read
+    seen = {}
+
+    async def fake_connect(dsn, **kw):
+        seen.update(kw)
+        return conn
+
+    monkeypatch.setattr(store_read.asyncpg, "connect", fake_connect)
+    return asyncio.run(
+        store_read.read_usage(_FAKE_DSN, "a1", as_of_ns)), seen
+
+
+def test_read_usage_statements_transaction_and_close(monkeypatch):
+    from as_maintained import store_read as sr
+    conn = _OpenCtxConn(_open_ctx_rows())
+    result, seen = _read_usage_with(monkeypatch, conn)
+    assert seen["timeout"] == 5 and seen["command_timeout"] == 5
+    assert seen["server_settings"] == {"default_transaction_read_only": "on"}
+    assert conn.tx_kwargs == {"isolation": "repeatable_read", "readonly": True}
+    as_of = datetime(2023, 11, 14, 22, 15, 0, 123456, tzinfo=_UTC)
+    assert conn.issued == [
+        (sr.SQL_ROUNDS, ("a1", as_of)), (sr.SQL_ROUNDS_LABELS, ("a1", as_of)),
+        (sr.SQL_MOVES, ("a1", as_of)), (sr.SQL_MOVES_LABELS, ("a1", as_of))]
+    assert result == {"meters": {
+        "count:rounds": {"status": "read", "value": 12,
+                         "source_labels": [], "more_labels": False},
+        "count:moves": {"status": "read", "value": 3,
+                        "source_labels": [], "more_labels": False}}}
+    assert conn.closed and conn.close_timeout == 2
+
+
+def test_read_usage_closes_on_error_and_drops_a_stuck_close(monkeypatch):
+    from as_maintained import store_read as sr
+    for q in (sr.SQL_ROUNDS, sr.SQL_ROUNDS_LABELS,
+              sr.SQL_MOVES, sr.SQL_MOVES_LABELS):
+        conn = _OpenCtxConn(_open_ctx_rows(), error_on=q)
+        with pytest.raises(RuntimeError):
+            _read_usage_with(monkeypatch, conn)
+        assert conn.closed
+    conn = _OpenCtxConn(_open_ctx_rows(), close_error=RuntimeError("stuck"))
+    _read_usage_with(monkeypatch, conn)
+    assert conn.terminated and conn.close_timeout == 2
+
+
+def test_read_usage_whole_read_is_bounded(monkeypatch):
+    from as_maintained import store_read as sr
+    monkeypatch.setattr(sr, "OPEN_CONTEXT_BUDGET_SECONDS", 0.05)
+    for q in (sr.SQL_ROUNDS, sr.SQL_MOVES_LABELS):
+        conn = _OpenCtxConn(_open_ctx_rows(), slow_on=q)
+        started = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            _read_usage_with(monkeypatch, conn)
+        assert time.monotonic() - started < 5
+        assert conn.closed and conn.close_timeout == 2
+
+
+def test_usage_close_counter_moves_once_per_meter(close_store):
+    from metrics import cm_episode_usage_close_read_total as ctr
+    calls, box = close_store
+
+    def val(meter, status):
+        return ctr.labels(meter=meter, status=status)._value.get()
+    keys = ("count:rounds", "count:moves")
+    read0 = {k: val(k, "read") for k in keys}
+    nr0 = {k: val(k, "not_read") for k in keys}
+    ctx = _close_ctx()
+    _open_ep(ctx)
+    _resolve(ctx)
+    assert {k: val(k, "read") - read0[k] for k in keys} == {k: 1 for k in keys}
+    box["error"] = RuntimeError("x")
+    ctx2 = _close_ctx()
+    _open_ep(ctx2)
+    _resolve(ctx2)
+    assert {k: val(k, "read") - read0[k] for k in keys} == {k: 1 for k in keys}
+    assert {k: val(k, "not_read") - nr0[k] for k in keys} == {k: 1 for k in keys}

@@ -116,7 +116,8 @@ async def read_declared_baseline(dsn: str | None, asset_id: str) -> str | None:
 MAX_COPIED_PART_CHARS = 65536
 _MAX_LABELS = 4
 # The whole read (connect, six statements) gets this long; closing gets a
-# little more. An episode's open waits no longer than the two together.
+# little more. An episode's open waits no longer than the two together. The
+# read at close (read_usage) uses the same budget.
 OPEN_CONTEXT_BUDGET_SECONDS = 10
 _CLOSE_SECONDS = 2
 
@@ -276,3 +277,38 @@ async def _read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> d
             conn.terminate()
     return {"windows": windows, "latest": latest,
             "meters": {"count:rounds": rounds, "count:moves": moves}}
+
+
+async def read_usage(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
+    """Read an asset's two usage meters as of as_of_ns (an episode's close).
+
+    Returns {"meters": {"count:rounds": m, "count:moves": m}} with each m as
+    in read_open_context. Both meters are read in one read-only
+    repeatable-read transaction. Errors propagate: the caller turns them into
+    a not-read marker. The whole read is bounded by
+    OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a timeout like any
+    other error.
+    """
+    return await asyncio.wait_for(
+        _read_usage(dsn, asset_id, as_of_ns),
+        timeout=OPEN_CONTEXT_BUDGET_SECONDS)
+
+
+async def _read_usage(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
+    as_of = _EPOCH + timedelta(microseconds=as_of_ns // 1000)
+    conn = await asyncpg.connect(
+        dsn, server_settings={"default_transaction_read_only": "on"},
+        timeout=5, command_timeout=5,
+    )
+    try:
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            rounds = await _meter(
+                conn, SQL_ROUNDS, SQL_ROUNDS_LABELS, asset_id, as_of)
+            moves = await _meter(
+                conn, SQL_MOVES, SQL_MOVES_LABELS, asset_id, as_of)
+    finally:
+        try:
+            await conn.close(timeout=_CLOSE_SECONDS)
+        except Exception:
+            conn.terminate()
+    return {"meters": {"count:rounds": rounds, "count:moves": moves}}

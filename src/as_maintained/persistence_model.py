@@ -162,6 +162,9 @@ class ClosedEpisodeRecord:
     mod_compliance: list[ModComplianceRecord] = field(default_factory=list)
     condition_ref: dict | None = None
     usage_at_open: dict | None = None
+    # Read when the episode closed; None when nothing was read (no store
+    # configured, or the episode closed before this field existed).
+    usage_at_close: dict | None = None
 
 
 @dataclass
