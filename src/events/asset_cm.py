@@ -61,6 +61,7 @@ from as_maintained.persistence_model import (
     ModComplianceRecord,
 )
 from as_maintained.store_read import (
+    READABLE_METERS,
     read_declared_baseline,
     read_maintained_history,
     read_manual_discrepancies,
@@ -69,10 +70,13 @@ from as_maintained.store_read import (
 )
 from as_maintained.store import disc_record_to_proto, proto_to_record, record_to_proto
 from baselines.loader import BaselineRegistry
+from usage_meters.loader import KINDS as _METER_KINDS, UsageMeters
 from events import failure_episodes as fe
 from metrics import (
     cm_episode_context_read_total,
     cm_episode_usage_close_read_total,
+    cm_episode_usage_not_declared_total,
+    cm_episode_usage_not_read_total,
     cm_failure_episode_part_withheld_total,
     cm_failure_episode_withheld_total,
 )
@@ -110,6 +114,11 @@ _KEY_NEXT_RECHECK = "next_recheck_ns"
 _baseline_registry: BaselineRegistry | None = None
 
 
+# Module-level usage-meter declarations -- installed by main.py when a folder
+# is named. None means no declarations: both default meters are read for every
+# asset. Tests inject their own via set_usage_meters().
+_usage_meters: UsageMeters | None = None
+
 _store_dsn: str | None = None
 
 
@@ -132,6 +141,11 @@ def set_baseline_registry(reg: BaselineRegistry) -> None:
     _baseline_registry = reg
 
 
+def set_usage_meters(declarations: UsageMeters | None) -> None:
+    global _usage_meters
+    _usage_meters = declarations
+
+
 def _baselines() -> BaselineRegistry:
     if _baseline_registry is None:
         raise RuntimeError(
@@ -139,6 +153,13 @@ def _baselines() -> BaselineRegistry:
             "before serving the AssetCM object"
         )
     return _baseline_registry
+
+
+def held_baseline_variants() -> list[str]:
+    """The platform variants of the baselines held now. Raises when no
+    baseline registry is installed, so a caller cannot take "none held"
+    from "not asked yet"."""
+    return list(_baselines().all_variants())
 
 
 # ---------------------------------------------------------------------------
@@ -1020,6 +1041,69 @@ async def _withhold_fault_before_telemetry(
 
 _METER_KEYS = ("count:rounds", "count:moves")
 _NOT_READ_STORE_ERROR = {"status": "not_read", "reason": "store_error"}
+_NOT_READ_NO_READER = {"status": "not_read", "reason": "no_reader"}
+
+
+def _declared_meters(baseline_id: str) -> tuple[tuple[str, ...], str]:
+    """The meter kinds declared for the variant of an episode's frozen
+    baseline, and the reason when none is: (kinds, reason). With no
+    declarations installed both default meters are read.
+
+    The three reasons are not one case. none_listed is a declaration: the
+    variant is listed with no meters. variant_unknown (the baseline is not
+    held, so the variant is not known) and variant_not_listed (the file has
+    no entry for the variant) say nothing was declared about the variant."""
+    if _usage_meters is None:
+        return (_METER_KEYS, "")
+    baseline = _baseline_by_id(baseline_id) if baseline_id else None
+    if baseline is None:
+        return ((), "variant_unknown")
+    kinds = _usage_meters.meters_for(baseline.platform_variant)
+    if kinds is None:
+        return ((), "variant_not_listed")
+    if not kinds:
+        return ((), "none_listed")
+    return (kinds, "")
+
+
+def _usage_status(reason: str) -> str:
+    """The status of a usage with no meter. not_declared only for a variant
+    listed with no meters; a variant the declarations do not know is
+    not_read, so it never reads as a deliberate empty declaration."""
+    return "not_declared" if reason == "none_listed" else "not_read"
+
+
+def _mark_no_meters(result: dict, reason: str, asset_id: str, at: str) -> None:
+    status = _usage_status(reason)
+    result["usage_status"] = status
+    result["usage_reason"] = reason
+    logger.warning(
+        "episode_usage_%s asset_id=%s at=%s reason=%s",
+        status, asset_id, at, reason,
+    )
+
+
+def _count_no_meters(result: dict, at: str) -> None:
+    status = result.get("usage_status")
+    reason = result.get("usage_reason", "")
+    if status == "not_declared":
+        cm_episode_usage_not_declared_total.labels(at=at, reason=reason).inc()
+    elif status == "not_read":
+        cm_episode_usage_not_read_total.labels(at=at, reason=reason).inc()
+
+
+def _usage_form(now_ns: int, as_of_ns: int, result: dict) -> dict:
+    """The stored usage. A not_read usage keeps its reason on the stored
+    record; a not_declared one has one reason only and stores none."""
+    usage = {"read_at_ns": now_ns, "as_of_ns": as_of_ns,
+             "meters": result["meters"]}
+    status = result.get("usage_status")
+    if status == "not_declared":
+        usage["status"] = "not_declared"
+    elif status == "not_read":
+        usage["status"] = "not_read"
+        usage["reason"] = result.get("usage_reason", "")
+    return usage
 
 
 async def _freeze_condition_and_usage(
@@ -1035,6 +1119,16 @@ async def _freeze_condition_and_usage(
     can delay the open: it is bounded (store_read.OPEN_CONTEXT_BUDGET_SECONDS
     plus the close), about twelve seconds at most. With no store configured
     nothing is frozen and both fields stay None.
+
+    Which meters are read is decided inside the journaled step, from the
+    declarations for the variant of the episode's frozen baseline. Only the
+    declared kinds are read. A declared kind with no reader is recorded as
+    not_read with reason no_reader. A variant listed with no kind is
+    recorded with status not_declared and no meter, never a zero. A variant
+    the declarations do not know (its baseline is not held, or the file has
+    no entry for it) is recorded with status not_read, its reason and no
+    meter, never a zero. With no declarations installed, count:rounds and
+    count:moves are read.
     """
     entry = record.episode_context[discrepancy_id]
     if not store_configured():
@@ -1043,20 +1137,35 @@ async def _freeze_condition_and_usage(
     asset_id = record.asset_id
     as_of_ns = entry.detected_at_ns
 
+    baseline_id = entry.baseline_id
+
     async def _read() -> dict:
+        # Everything that depends on the declarations is decided in here, so
+        # the journaled result is all the code after the step uses.
+        kinds, reason = _declared_meters(baseline_id)
+        readable = tuple(
+            k for k in kinds if k in READABLE_METERS)
         try:
-            return await read_open_context(dsn, asset_id, as_of_ns)
+            result = await read_open_context(
+                dsn, asset_id, as_of_ns, meters=readable)
         except Exception as exc:
             # Class name only: a driver message can carry connection details.
             logger.warning(
                 "episode_condition_read_failed asset_id=%s error=%s",
                 asset_id, type(exc).__name__,
             )
-            return {
+            result = {
                 "windows": dict(_NOT_READ_STORE_ERROR),
                 "latest": dict(_NOT_READ_STORE_ERROR),
-                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in _METER_KEYS},
+                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in readable},
             }
+        result["meters"] = {
+            k: (result["meters"][k] if k in readable
+                else dict(_NOT_READ_NO_READER))
+            for k in _METER_KINDS if k in kinds}
+        if not kinds:
+            _mark_no_meters(result, reason, asset_id, "open")
+        return result
 
     result = await ctx.run("freeze-condition-and-usage-at-open", _read)
     entry.condition_ref = {
@@ -1064,16 +1173,13 @@ async def _freeze_condition_and_usage(
         "windows": result["windows"],
         "latest": result["latest"],
     }
-    entry.usage_at_open = {
-        "read_at_ns": now_ns,
-        "as_of_ns": as_of_ns,
-        "meters": result["meters"],
-    }
+    entry.usage_at_open = _usage_form(now_ns, as_of_ns, result)
     parts = [("windows", result["windows"]), ("latest", result["latest"])]
-    parts += [(k, result["meters"][k]) for k in _METER_KEYS]
+    parts += list(result["meters"].items())
     for part, value in parts:
         cm_episode_context_read_total.labels(
             part=part, status=value.get("status", "")).inc()
+    _count_no_meters(result, "open")
 
 
 async def _read_usage_at_close(
@@ -1084,9 +1190,14 @@ async def _read_usage_at_close(
 ) -> None:
     """ADR-0051 §3: read the asset's usage as an episode closes.
 
-    The same two meters as at open, read once as of the close time. One read
-    attempt, journaled, and never a reason to refuse or fail a close: a
-    failure is recorded as not_read and the episode closes anyway. The read
+    The meters declared for the variant of the episode's frozen baseline,
+    chosen as at open and inside the journaled step, read once as of the
+    close time. When no declared kind has a reader the store is not asked.
+    The declarations are read when the step runs, so a set that changed
+    between the open and the close gives the two readings different kinds.
+    One read attempt, journaled, and never a reason to refuse or fail a
+    close: a failure is recorded as not_read and the episode closes anyway.
+    The read
     can delay the close: it is bounded (store_read.OPEN_CONTEXT_BUDGET_SECONDS
     plus the close), about twelve seconds at most. With no store configured
     nothing is read and usage_at_close stays None.
@@ -1097,28 +1208,40 @@ async def _read_usage_at_close(
     asset_id = record.asset_id
     as_of_ns = closed.cleared_at_ns
 
+    baseline_id = closed.baseline_id
+
     async def _read() -> dict:
-        try:
-            return await read_usage(dsn, asset_id, as_of_ns)
-        except Exception as exc:
-            # Class name only: a driver message can carry connection details.
-            logger.warning(
-                "episode_usage_close_read_failed asset_id=%s error=%s",
-                asset_id, type(exc).__name__,
-            )
-            return {
-                "meters": {k: dict(_NOT_READ_STORE_ERROR) for k in _METER_KEYS},
-            }
+        kinds, reason = _declared_meters(baseline_id)
+        readable = tuple(
+            k for k in kinds if k in READABLE_METERS)
+        result: dict = {"meters": {}}
+        if readable:
+            try:
+                result = await read_usage(
+                    dsn, asset_id, as_of_ns, meters=readable)
+            except Exception as exc:
+                # Class name only: a driver message can carry connection
+                # details.
+                logger.warning(
+                    "episode_usage_close_read_failed asset_id=%s error=%s",
+                    asset_id, type(exc).__name__,
+                )
+                result = {"meters": {
+                    k: dict(_NOT_READ_STORE_ERROR) for k in readable}}
+        result["meters"] = {
+            k: (result["meters"][k] if k in readable
+                else dict(_NOT_READ_NO_READER))
+            for k in _METER_KINDS if k in kinds}
+        if not kinds:
+            _mark_no_meters(result, reason, asset_id, "close")
+        return result
 
     result = await ctx.run("read-usage-at-close", _read)
-    closed.usage_at_close = {
-        "read_at_ns": now_ns,
-        "as_of_ns": as_of_ns,
-        "meters": result["meters"],
-    }
-    for k in _METER_KEYS:
+    closed.usage_at_close = _usage_form(now_ns, as_of_ns, result)
+    for k, m in result["meters"].items():
         cm_episode_usage_close_read_total.labels(
-            meter=k, status=result["meters"][k].get("status", "")).inc()
+            meter=k, status=m.get("status", "")).inc()
+    _count_no_meters(result, "close")
 
 
 async def _emit_failure_episode(

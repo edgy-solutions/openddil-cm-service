@@ -1,0 +1,81 @@
+# =============================================================================
+# Usage meters: the usage counts each platform variant declares (ADR-0051 §3)
+# =============================================================================
+# STATUS: PROVISIONAL. Nothing in this repository reads this file. Its rules
+# are held by tests/test_usage_meters.py.
+#
+# Each entry below declares the two meters ADR-0051 §3 marks as existing
+# today, for each variant that has a baseline in baselines/. A reader that
+# read those two for every asset before this file existed therefore reads the
+# same two with it.
+#
+# Which meter a variant wears by is the project owner's to say, and it is not
+# said here. An entry is not a claim that the variant fires rounds, or that
+# moves wear it.
+#
+# WHAT A METER IS (ADR-0051 §3)
+#   A failure rate needs a denominator, and the right one depends on the
+#   variant. A meter is a count or a duration per asset. A failure episode
+#   stores the value of each meter its variant declares, once when the
+#   episode opens and once when it closes. A rate is computed when it is
+#   read, from those stored values, and is never stored itself.
+#
+# METER KINDS
+#   The three kinds below are the rows of the table in ADR-0051 §3. This
+#   file's own rule, which the decision record does not state: a kind that
+#   is not listed below is refused, so a kind is added to this list before
+#   any entry declares it.
+#
+#   count:rounds       Rounds launched by the asset.
+#   count:moves        Times the asset's posture changed to moving. This file
+#                      does not say what span of time a stored value covers;
+#                      that is for the reader that counts it to state.
+#   duration:emitting  Time the asset spent emitting. ADR-0051 §3 marks it
+#                      as needing an accumulator, so no variant declares it
+#                      here.
+#
+# RULES FOR A READER
+#   These are rules, not a description of a reader. No reader is in this
+#   repository.
+#   - It reads only the meters its variant declares.
+#   - A variant listed here with no meter is marked `not_declared`.
+#   - A variant the reader does not find here is marked `not_read`. That is
+#     not a declaration: nothing was declared about the variant.
+#   - A declared kind the reader cannot read is marked `not_read`, with the
+#     reason.
+#   - None of these is a zero. A record never carries a zero for a meter that
+#     was not read, and a meter that is missing from a record is not a zero.
+#   - It takes the whole file or none of it. A key it does not know, a kind
+#     that is not listed above, a kind listed twice, a repeated key, or a
+#     value of the wrong shape is a reason to refuse the file, not to skip
+#     the entry. A file that lists no variant is refused as well.
+#
+# ONE FILE, NO MERGE
+#   A deployment that declares its own variants supplies its own copy of this
+#   file in place of this one, beside its own enumeration files. A reader
+#   never merges two copies, so the copy repeats every entry it keeps.
+#
+# KEYS
+#   A key under `variants` is a platform variant spelled exactly as a
+#   baseline's `platform_variant` field spells it. The comparison is exact:
+#   no case folding and no trimming.
+# =============================================================================
+schema_version: 1
+
+variants:
+  F-35A-Block4:
+    meters:
+      - "count:rounds"
+      - "count:moves"
+  M1A2-SEPv3:
+    meters:
+      - "count:rounds"
+      - "count:moves"
+  MRAD_Sensor:
+    meters:
+      - "count:rounds"
+      - "count:moves"
+  UH-60M:
+    meters:
+      - "count:rounds"
+      - "count:moves"

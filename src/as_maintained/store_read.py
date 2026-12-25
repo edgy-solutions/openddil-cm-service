@@ -150,6 +150,23 @@ SQL_MOVES_LABELS = (
     "AND data->>'to' = 'moving' AND \"time\" <= $2 LIMIT 9"
 )
 
+_METER_SQL = {
+    "count:rounds": (SQL_ROUNDS, SQL_ROUNDS_LABELS),
+    "count:moves": (SQL_MOVES, SQL_MOVES_LABELS),
+}
+READABLE_METERS = ("count:rounds", "count:moves")
+
+
+def _check_meters(meters) -> tuple:
+    """The kinds to read, as a tuple; an unknown kind raises before any
+    connection is opened."""
+    kinds = tuple(meters)
+    for kind in kinds:
+        if kind not in _METER_SQL:
+            raise ValueError("meter kind has no reader")
+    return kinds
+
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -211,29 +228,39 @@ async def _meter(conn, count_sql: str, label_sql: str, asset_id: str, as_of) -> 
     }
 
 
-async def read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
+async def read_open_context(
+    dsn: str | None, asset_id: str, as_of_ns: int,
+    meters: tuple = READABLE_METERS,
+) -> dict:
     """Read an asset's condition and usage for an episode that is opening.
 
-    Only the two meters are as of as_of_ns, the episode's detection: each
+    Only the meters are as of as_of_ns, the episode's detection: each
     counts rows up to that time. The windows and latest parts are the rows
     as they stand when this runs. Both tables hold the latest row only, so
     there is no earlier row to read; the caller records the read time
     beside them.
 
-    Returns {"windows": part, "latest": part, "meters": {"count:rounds": m,
-    "count:moves": m}} where a part is copied, no_row or too_large and a
-    meter is read. All six statements run in one read-only repeatable-read
-    transaction. Errors propagate (connect, timeout, SQL, a JSON column that
-    does not parse): the caller turns them into a not-read marker. The whole
-    read is bounded by OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a
-    timeout like any other error.
+    meters names the kinds to read (default: count:rounds and count:moves),
+    in the order wanted; a kind with no reader raises ValueError before any
+    connection is opened. Returns {"windows": part, "latest": part,
+    "meters": {kind: m, ...}} with exactly the kinds asked for, in that
+    order, where a part is copied, no_row or too_large and a meter is read.
+    With no kinds, windows and latest are still read and "meters" is {}.
+    All statements run in one read-only repeatable-read transaction. Errors
+    propagate (connect, timeout, SQL, a JSON column that does not parse):
+    the caller turns them into a not-read marker. The whole read is bounded
+    by OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a timeout like any
+    other error.
     """
+    kinds = _check_meters(meters)
     return await asyncio.wait_for(
-        _read_open_context(dsn, asset_id, as_of_ns),
+        _read_open_context(dsn, asset_id, as_of_ns, kinds),
         timeout=OPEN_CONTEXT_BUDGET_SECONDS)
 
 
-async def _read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
+async def _read_open_context(
+    dsn: str | None, asset_id: str, as_of_ns: int, kinds: tuple,
+) -> dict:
     as_of = _EPOCH + timedelta(microseconds=as_of_ns // 1000)
     conn = await asyncpg.connect(
         dsn, server_settings={"default_transaction_read_only": "on"},
@@ -243,10 +270,11 @@ async def _read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> d
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             wrow = await conn.fetchrow(SQL_WINDOWS, asset_id)
             lrow = await conn.fetchrow(SQL_LATEST, asset_id)
-            rounds = await _meter(
-                conn, SQL_ROUNDS, SQL_ROUNDS_LABELS, asset_id, as_of)
-            moves = await _meter(
-                conn, SQL_MOVES, SQL_MOVES_LABELS, asset_id, as_of)
+            read = {}
+            for kind in kinds:
+                count_sql, label_sql = _METER_SQL[kind]
+                read[kind] = await _meter(
+                    conn, count_sql, label_sql, asset_id, as_of)
             if wrow is None:
                 windows = {"status": "no_row"}
             else:
@@ -275,26 +303,36 @@ async def _read_open_context(dsn: str | None, asset_id: str, as_of_ns: int) -> d
             await conn.close(timeout=_CLOSE_SECONDS)
         except Exception:
             conn.terminate()
-    return {"windows": windows, "latest": latest,
-            "meters": {"count:rounds": rounds, "count:moves": moves}}
+    return {"windows": windows, "latest": latest, "meters": read}
 
 
-async def read_usage(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
-    """Read an asset's two usage meters as of as_of_ns (an episode's close).
+async def read_usage(
+    dsn: str | None, asset_id: str, as_of_ns: int,
+    meters: tuple = READABLE_METERS,
+) -> dict:
+    """Read an asset's usage meters as of as_of_ns (an episode's close).
 
-    Returns {"meters": {"count:rounds": m, "count:moves": m}} with each m as
-    in read_open_context. Both meters are read in one read-only
-    repeatable-read transaction. Errors propagate: the caller turns them into
-    a not-read marker. The whole read is bounded by
+    meters names the kinds to read (default: count:rounds and count:moves);
+    a kind with no reader raises ValueError before any connection is opened.
+    Returns {"meters": {kind: m, ...}} with exactly the kinds asked for, in
+    that order, each m as in read_open_context. With no kinds nothing is read
+    and no connection is opened: {"meters": {}}. Otherwise the meters are
+    read in one read-only repeatable-read transaction. Errors propagate: the
+    caller turns them into a not-read marker. The whole read is bounded by
     OPEN_CONTEXT_BUDGET_SECONDS, past which it raises a timeout like any
     other error.
     """
+    kinds = _check_meters(meters)
+    if not kinds:
+        return {"meters": {}}
     return await asyncio.wait_for(
-        _read_usage(dsn, asset_id, as_of_ns),
+        _read_usage(dsn, asset_id, as_of_ns, kinds),
         timeout=OPEN_CONTEXT_BUDGET_SECONDS)
 
 
-async def _read_usage(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
+async def _read_usage(
+    dsn: str | None, asset_id: str, as_of_ns: int, kinds: tuple,
+) -> dict:
     as_of = _EPOCH + timedelta(microseconds=as_of_ns // 1000)
     conn = await asyncpg.connect(
         dsn, server_settings={"default_transaction_read_only": "on"},
@@ -302,13 +340,14 @@ async def _read_usage(dsn: str | None, asset_id: str, as_of_ns: int) -> dict:
     )
     try:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
-            rounds = await _meter(
-                conn, SQL_ROUNDS, SQL_ROUNDS_LABELS, asset_id, as_of)
-            moves = await _meter(
-                conn, SQL_MOVES, SQL_MOVES_LABELS, asset_id, as_of)
+            read = {}
+            for kind in kinds:
+                count_sql, label_sql = _METER_SQL[kind]
+                read[kind] = await _meter(
+                    conn, count_sql, label_sql, asset_id, as_of)
     finally:
         try:
             await conn.close(timeout=_CLOSE_SECONDS)
         except Exception:
             conn.terminate()
-    return {"meters": {"count:rounds": rounds, "count:moves": moves}}
+    return {"meters": read}
