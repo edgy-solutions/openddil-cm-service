@@ -108,7 +108,11 @@ class DiscrepancyRecord:
 @dataclass
 class EpisodeContextRecord:
     """The asset's configuration frozen at the moment an episode OPENED
-    (ADR-0051 §2, baseline and mod list only).
+    (ADR-0051 §2): the baseline and mod list, the condition_ref (a copy of
+    the asset's telemetry windows and latest-state rows) and usage_at_open
+    (rounds and moves counters as of detection; the copied rows are as they
+    stood at the read, whose time is kept beside them). The last two are
+    None when nothing was frozen (no store configured).
 
     Kept OFF DiscrepancyRecord on purpose: that dataclass is the wire shape
     of `discrepancies` / `manual_discrepancies` on asset-cm-state, and
@@ -120,6 +124,8 @@ class EpisodeContextRecord:
     detected_at_ns: int = 0
     baseline_id: str = ""
     mod_compliance: list[ModComplianceRecord] = field(default_factory=list)
+    condition_ref: dict | None = None
+    usage_at_open: dict | None = None
 
 
 @dataclass
@@ -150,9 +156,12 @@ class ClosedEpisodeRecord:
     cleared_by: str = ""
     resolution: str = ""
     # Frozen at open (EpisodeContextRecord); empty when the episode had no
-    # context entry (re-seeded from the store after a state wipe).
+    # context entry (re-seeded from the store after a state wipe). The last
+    # two are None when nothing was frozen.
     baseline_id: str = ""
     mod_compliance: list[ModComplianceRecord] = field(default_factory=list)
+    condition_ref: dict | None = None
+    usage_at_open: dict | None = None
 
 
 @dataclass

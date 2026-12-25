@@ -5,6 +5,24 @@ Shared by the per-close emit (events/asset_cm.py) and the backfill
 episode. The projector copies the shape byte-for-byte; the golden file
 src/tests/golden/failure_episode_record.json is the contract.
 
+A record may carry two optional keys, condition_ref and usage_at_open: the
+asset's condition and usage frozen when the episode opened (ADR-0051 section
+2). They appear only when the episode has them, so a record for an episode
+with nothing frozen is unchanged. A copied value leaves only when its source
+label equals the record's label; otherwise that part is a withheld marker.
+The comparison is exact: no case folding, no trimming, and the release
+lists must hold the same entries (order and repeats aside). That a source
+row was too large to copy is told under the same rule, since it is read
+from the row. The golden file
+src/tests/golden/failure_episode_record_with_context.json is the contract
+for the two keys.
+
+The two sides treat an undeclared release list differently. A source row
+with none (missing or null) equals no record, so nothing read from it
+leaves. The record's own list, when the asset's label has none, goes out as
+the empty list, as it did before the two keys existed; that record
+therefore equals a source row declared as the empty list, and no other.
+
 A record is never written without a declared label (ADR-0029 section 7,
 ADR-0055 section 1a: a default is not a declaration). A refusal is returned,
 never dropped silently.
@@ -32,6 +50,129 @@ def has_tier(tier) -> bool:
                for k in ("edge_id", "region_id"))
 
 
+_METERS = ("count:rounds", "count:moves")
+
+
+def _norm_label(nation, releasable) -> tuple | None:
+    """A label as a comparable key, or None when it is not a full
+    declaration: the nation must be a non-empty string and releasable_to a
+    list of strings. A missing or null releasable_to is not the empty list,
+    so a source row that never declared one equals no record."""
+    if not isinstance(nation, str) or not nation:
+        return None
+    if not isinstance(releasable, list) or not all(
+            isinstance(x, str) for x in releasable):
+        return None
+    return (nation, frozenset(releasable))
+
+
+def _labels_equal(source_labels, more, nation, releasable) -> bool:
+    if more:
+        return False
+    want = _norm_label(nation, releasable)
+    if want is None:
+        return False
+    for src in source_labels:
+        if not isinstance(src, dict):
+            return False
+        if _norm_label(src.get("originator_nation"),
+                       src.get("releasable_to")) != want:
+            return False
+    return True
+
+
+def _malformed() -> dict:
+    return {"status": "not_read", "reason": "malformed"}
+
+
+def _label_differs() -> dict:
+    return {"status": "withheld", "reason": "label_differs"}
+
+
+def _wire_part(part, nation, releasable) -> dict:
+    if not isinstance(part, dict):
+        return _malformed()
+    status = part.get("status")
+    if status == "no_row":
+        return {"status": "no_row"}
+    if status == "not_read" and part.get("reason") == "store_error":
+        return {"status": "not_read", "reason": "store_error"}
+    if status == "not_read" and part.get("reason") == "too_large":
+        # The label is compared before the size is told: that a source row
+        # is over the cap is read from that row. A stored part with no
+        # label to compare is withheld.
+        src = part.get("source_label")
+        if isinstance(src, dict) and _labels_equal(
+                [src], False, nation, releasable):
+            return {"status": "not_read", "reason": "too_large"}
+        return _label_differs()
+    if (status == "copied" and isinstance(part.get("values"), dict)
+            and isinstance(part.get("source_label"), dict)):
+        if _labels_equal([part["source_label"]], False, nation, releasable):
+            return {"status": "copied", "values": part["values"]}
+        return _label_differs()
+    return _malformed()
+
+
+def _wire_meter(meter, nation, releasable) -> dict:
+    if not isinstance(meter, dict):
+        return _malformed()
+    status = meter.get("status")
+    if status == "not_read" and meter.get("reason") == "store_error":
+        return {"status": "not_read", "reason": "store_error"}
+    value = meter.get("value")
+    if (status == "read" and isinstance(value, int)
+            and not isinstance(value, bool) and value >= 0
+            and isinstance(meter.get("source_labels"), list)
+            and isinstance(meter.get("more_labels"), bool)):
+        if _labels_equal(meter["source_labels"], meter["more_labels"],
+                         nation, releasable):
+            return {"status": "read", "value": value}
+        return _label_differs()
+    return _malformed()
+
+
+def _wire_ns(x) -> int:
+    return x if isinstance(x, int) and not isinstance(x, bool) and x > 0 else 0
+
+
+def wire_condition(cond, nation, releasable) -> dict:
+    """The wire form of a stored condition_ref. Pure; never raises."""
+    cond = cond if isinstance(cond, dict) else {}
+    return {"read_at_ns": _wire_ns(cond.get("read_at_ns")),
+            "windows": _wire_part(cond.get("windows"), nation, releasable),
+            "latest": _wire_part(cond.get("latest"), nation, releasable)}
+
+
+def wire_usage(usage, nation, releasable) -> dict:
+    """The wire form of a stored usage_at_open. Pure; never raises."""
+    usage = usage if isinstance(usage, dict) else {}
+    meters = usage.get("meters") if isinstance(usage.get("meters"), dict) else {}
+    return {"read_at_ns": _wire_ns(usage.get("read_at_ns")),
+            "as_of_ns": _wire_ns(usage.get("as_of_ns")),
+            "meters": {k: _wire_meter(meters.get(k), nation, releasable)
+                       for k in _METERS}}
+
+
+def withheld_parts(labels: dict | None, episode: dict) -> list[str]:
+    """Names of the parts of the record that went out as withheld, in order:
+    condition_ref.windows, condition_ref.latest, then the two usage meters."""
+    ep = episode or {}
+    labels = labels or {}
+    nation = labels.get("originator_nation") or ""
+    releasable = list(labels.get("releasable_to") or [])
+    out: list[str] = []
+    if ep.get("condition_ref") is not None:
+        cond = wire_condition(ep["condition_ref"], nation, releasable)
+        out += [f"condition_ref.{k}" for k in ("windows", "latest")
+                if cond[k]["status"] == "withheld"]
+    if ep.get("usage_at_open") is not None:
+        usage = wire_usage(ep["usage_at_open"], nation, releasable)
+        out += [f"usage_at_open.{k}" for k in _METERS
+                if usage["meters"][k]["status"] == "withheld"]
+    return out
+
+
 def build_record(
     asset_id: str,
     labels: dict | None,
@@ -44,7 +185,10 @@ def build_record(
     tier: {"edge_id", "region_id"}. A tier block with neither id (a
     non-empty string) is refused as no_tier; a record is never the hub's for
     lack of one.
-    episode: a ClosedEpisodeRecord as a dict (the stored form).
+    episode: a ClosedEpisodeRecord as a dict (the stored form). Its optional
+    condition_ref and usage_at_open, when not None, are added as keys in their
+    wire form (wire_condition, wire_usage); a malformed stored value becomes a
+    malformed marker, never a raise.
     """
     ep = episode or {}
     tier = tier or {}
@@ -84,6 +228,14 @@ def build_record(
         "region_id": (tier["region_id"]
                       if isinstance(tier.get("region_id"), str) else ""),
     }
+    # The same default as the record's own releasable_to above: a label
+    # with no release list is compared as the empty list, so the parts are
+    # judged against exactly the label the record goes out under.
+    releasable = list(labels.get("releasable_to") or [])
+    if ep.get("condition_ref") is not None:
+        obj["condition_ref"] = wire_condition(ep["condition_ref"], nation, releasable)
+    if ep.get("usage_at_open") is not None:
+        obj["usage_at_open"] = wire_usage(ep["usage_at_open"], nation, releasable)
     return json.dumps(obj, sort_keys=True).encode("utf-8"), None
 
 
