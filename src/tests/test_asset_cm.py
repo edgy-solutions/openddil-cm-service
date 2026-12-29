@@ -1024,6 +1024,106 @@ def test_manual_discrepancy_no_fault_code_no_component_keeps_legacy_path(
     assert entry["sources"] == []
 
 
+def _legacy_payload(event_id="evt-1", description="Visual: hatch hinge cracked"):
+    p = {
+        "recordedBy": "operator.atlantia",
+        "manualDiscrepancy": {
+            "description": description,
+            "severity": "MAJOR",
+            "recommendedAction": "Replace hatch assembly",
+        },
+    }
+    if event_id:
+        p["eventId"] = event_id
+    return p
+
+
+def test_manual_discrepancy_no_code_no_component_redelivery_is_a_no_op(
+    install_registry_and_publisher,
+):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload()))  # redelivery
+
+    manual = ctx._state["am_state"]["manual_discrepancies"]
+    assert len(manual) == 1
+    assert manual[0]["sources"] == []
+
+
+def test_manual_discrepancy_no_code_no_component_two_events_stay_two(
+    install_registry_and_publisher,
+):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload(event_id="evt-1")))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload(event_id="evt-2")))
+
+    manual = ctx._state["am_state"]["manual_discrepancies"]
+    assert len(manual) == 2
+
+
+def test_manual_discrepancy_no_code_no_component_empty_event_id_not_a_repeat(
+    install_registry_and_publisher,
+):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload(event_id="")))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload(event_id="")))
+
+    st = ctx._state["am_state"]
+    assert len(st["manual_discrepancies"]) == 2
+    assert st["legacy_report_event_ids"] == []
+
+
+def test_legacy_report_event_ids_survive_the_state_round_trip(
+    install_registry_and_publisher,
+):
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload()))
+    assert ctx._state["am_state"]["legacy_report_event_ids"] == ["evt-1"]
+
+    # Through the decoder, and through a recompute (all three return paths).
+    r = asset_cm._dict_to_record(ctx._state["am_state"])
+    assert r.legacy_report_event_ids == ["evt-1"]
+    assert asset_cm._reanalyze(r, now_ns=ctx._now_ns + 1) \
+        .legacy_report_event_ids == ["evt-1"]
+    nobase = asset_cm._dict_to_record(ctx._state["am_state"])
+    nobase.baseline_id = ""
+    assert asset_cm._reanalyze(nobase, now_ns=ctx._now_ns + 1) \
+        .legacy_report_event_ids == ["evt-1"]
+    gone = asset_cm._dict_to_record(ctx._state["am_state"])
+    gone.baseline_id = "no-such-baseline"
+    assert asset_cm._reanalyze(gone, now_ns=ctx._now_ns + 1) \
+        .legacy_report_event_ids == ["evt-1"]
+
+    # A redelivery after the state has been through a new event is a no-op.
+    ctx._now_ns += 10 * 1_000_000_000
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload()))
+    assert len(ctx._state["am_state"]["manual_discrepancies"]) == 1
+
+    # Durable state written before the field existed decodes to a default.
+    old = {k: v for k, v in ctx._state["am_state"].items()
+           if k != "legacy_report_event_ids"}
+    assert asset_cm._dict_to_record(old).legacy_report_event_ids == []
+
+
+def test_asset_cm_state_payload_has_no_legacy_report_event_ids(
+    install_registry_and_publisher,
+):
+    published = install_registry_and_publisher
+    ctx = StubCtx(key="dis:1:1:4773", now_ns=_now_ns())
+    asyncio.run(observe(ctx, _silver_event_dict()))
+    asyncio.run(apply_cm_event(ctx, _legacy_payload()))
+    assert ctx._state["am_state"]["legacy_report_event_ids"] == ["evt-1"]
+
+    states = [json.loads(v) for t, _k, v in published if t == "asset-cm-state"]
+    assert states
+    assert all("legacy_report_event_ids" not in p for p in states)
+
+
 def test_manual_discrepancy_coded_and_no_code_same_component_are_separate(
     install_registry_and_publisher,
 ):

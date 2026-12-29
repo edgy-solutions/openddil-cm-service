@@ -568,6 +568,13 @@ def _apply_event_to_record(
             # amendment 2026-10-05: a report with no fault code keeps its
             # component; only a report with neither code nor component
             # keeps the legacy path).
+            # A redelivery (same non-empty event_id) is a no-op; an empty
+            # event_id is never treated as a repeat.
+            legacy_event_id = _get("event_id") or ""
+            if legacy_event_id and (
+                legacy_event_id in record.legacy_report_event_ids
+            ):
+                return
             record.manual_discrepancies.append(DiscrepancyRecord(
                 discrepancy_id=str(uuid.uuid5(
                     uuid.NAMESPACE_URL,
@@ -579,6 +586,8 @@ def _apply_event_to_record(
                 recommended_action=recommended_action,
                 detected_at_ns=now_ns,
             ))
+            if legacy_event_id:
+                record.legacy_report_event_ids.append(legacy_event_id)
             return
 
         # Either fault_code is non-empty, or fault_code is empty but a
@@ -771,11 +780,13 @@ def _reanalyze(record: AsMaintainedRecord, *, now_ns: int) -> AsMaintainedRecord
     # partial propagation: the history is there until the next recompute.
     preserved_closed = list(record.closed_episodes)
     preserved_context = dict(record.episode_context)
+    preserved_legacy_ids = list(record.legacy_report_event_ids)
 
     if not record.baseline_id:
         record.manual_discrepancies = preserved_manual
         record.closed_episodes = preserved_closed
         record.episode_context = preserved_context
+        record.legacy_report_event_ids = preserved_legacy_ids
         return record  # registered but no baseline assigned
 
     baseline = _baseline_by_id(record.baseline_id)
@@ -787,6 +798,7 @@ def _reanalyze(record: AsMaintainedRecord, *, now_ns: int) -> AsMaintainedRecord
         record.manual_discrepancies = preserved_manual
         record.closed_episodes = preserved_closed
         record.episode_context = preserved_context
+        record.legacy_report_event_ids = preserved_legacy_ids
         return record
 
     proto = record_to_proto(record)
@@ -813,6 +825,7 @@ def _reanalyze(record: AsMaintainedRecord, *, now_ns: int) -> AsMaintainedRecord
     out.releasable_to = preserved_releasable
     out.closed_episodes = preserved_closed
     out.episode_context = preserved_context
+    out.legacy_report_event_ids = preserved_legacy_ids
     return out
 
 
@@ -922,6 +935,7 @@ async def _emit_asset_cm_state(
     # change. ADR-0051 item 2 (the store table) decides what is projected.
     payload.pop("closed_episodes", None)
     payload.pop("episode_context", None)
+    payload.pop("legacy_report_event_ids", None)
     # The asset's observation clock is telemetry_latest_state.last_sample_at,
     # in the asset's reporting row, which every sample already writes. It
     # stays on the record and in Restate state (it drives STALE) but is not
@@ -1456,6 +1470,7 @@ def _dict_to_record(d: dict) -> AsMaintainedRecord:
             k: _context_from_dict(v)
             for k, v in (d.get("episode_context") or {}).items()
         },
+        legacy_report_event_ids=list(d.get("legacy_report_event_ids") or []),
     )
 
 

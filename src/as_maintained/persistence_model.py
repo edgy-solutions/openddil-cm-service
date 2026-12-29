@@ -221,3 +221,7 @@ class AsMaintainedRecord:
     # table) decides what is projected.
     closed_episodes: list[ClosedEpisodeRecord] = field(default_factory=list)
     episode_context: dict[str, EpisodeContextRecord] = field(default_factory=dict)
+    # Event ids of reports taken on the legacy path (no fault code, no
+    # component), so a redelivery is a no-op. Durable state only, not
+    # published on asset-cm-state; defaulted so earlier durable state decodes.
+    legacy_report_event_ids: list[str] = field(default_factory=list)
